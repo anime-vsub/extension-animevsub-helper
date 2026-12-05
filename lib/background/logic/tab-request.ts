@@ -51,6 +51,16 @@ async function fetchInPage(spec: TabFetchSpec): Promise<RequestResponse> {
     headers[key] = value
   })
 
+  // The tab is a real rendered page, so its own scripts have already
+  // run: harvest their proof-of-view proof and transformed token
+  // (pv depends on real layout offsets and cannot be recomputed
+  // faithfully from the raw HTML).
+  const pageGlobals = window as unknown as Record<string, unknown>
+  if (typeof pageGlobals._avsPv === "string")
+    headers["x-avs-pv"] = pageGlobals._avsPv
+  if (typeof pageGlobals._avsSk === "string")
+    headers["x-avs-sk"] = pageGlobals._avsSk
+
   let data: string
   if (spec.responseType === "arraybuffer") {
     const bytes = new Uint8Array(await res.arrayBuffer())
