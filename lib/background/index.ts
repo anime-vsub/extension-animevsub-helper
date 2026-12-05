@@ -1,4 +1,3 @@
-/* eslint-disable operator-linebreak */
 /* eslint-disable no-undef */
 
 import { onMessage } from "@tachibana-shin/webext-bridge/background"
@@ -7,9 +6,14 @@ import browser from "webextension-polyfill"
 
 import referrersDefault from "../../map-referer.json"
 import { arrayBufferToBase64 } from "../logic/arrayBufferToBase64"
+import {
+  classifyResponse,
+  cloudflareChallengeError
+} from "../logic/detect-challenge"
 
 import { getReferrers } from "./logic/get-referrers"
 import { installReferrers } from "./logic/install-referers"
+import { openFocusedTab, runRequestInTab } from "./logic/tab-request"
 
 // setup install rules default
 const setup = Promise.all([
@@ -46,6 +50,12 @@ export type RequestOption = Pick<
   responseType?: "arraybuffer" | "json" | "text"
   signalId?: string | true
   data?: Record<string, number | string | boolean> | string
+  /**
+   * Force the request to be sent from inside a background tab on the
+   * target origin (opened, loaded and waited on first), skipping the
+   * plain background fetch entirely.
+   */
+  forceTab?: boolean
 }
 
 // eslint-disable-next-line functional/no-classes
@@ -69,14 +79,10 @@ const eventsAbort = new (class EventsAbort {
   }
 })()
 
-async function sendRequest({
-  url,
-  headers,
-  responseType,
-  signalId,
-  method,
-  data
-}: RequestOption): Promise<RequestResponse> {
+async function fetchFromBackground(
+  { url, headers, responseType, method, data }: RequestOption,
+  signal?: AbortSignal
+): Promise<RequestResponse> {
   // eslint-disable-next-line functional/no-let
   let form: FormData | string | undefined
   if (data) {
@@ -90,6 +96,32 @@ async function sendRequest({
       form = data
     }
   }
+
+  await setup
+
+  if (headers?.["c-cookie"]) await setCookie(url, headers["c-cookie"])
+
+  const res = await fetch(url, {
+    headers: new Headers(headers),
+    credentials: "include",
+    signal,
+    method,
+    body: form
+  })
+
+  return {
+    headers: await mergeSetCookie(res.headers, res.url),
+    data:
+      responseType === "arraybuffer"
+        ? await res.arrayBuffer().then(arrayBufferToBase64)
+        : await res.text(),
+    url: res.url,
+    status: res.status
+  }
+}
+
+async function sendRequest(req: RequestOption): Promise<RequestResponse> {
+  const { signalId } = req
 
   // eslint-disable-next-line functional/no-let
   let signal: AbortSignal | undefined
@@ -110,36 +142,31 @@ async function sendRequest({
     }
   }
 
-  await setup
+  const fallbackFetch = () => fetchFromBackground(req, signal)
 
-  if (headers?.["c-cookie"]) await setCookie(url, headers["c-cookie"])
+  try {
+    if (req.forceTab) return await runRequestInTab(req, fallbackFetch)
 
-  return fetch(url, {
-    headers: new Headers(headers),
-    credentials: "include",
-    signal,
-    method,
-    body: form
-  })
-    .then(async (res) => {
-      cancelAbort?.()
-
-      return {
-        headers: await mergeSetCookie(res.headers, res.url),
-        data:
-          responseType === "arraybuffer"
-            ? // eslint-disable-next-line promise/no-nesting, indent
-              await res.arrayBuffer().then(arrayBufferToBase64)
-            : await res.text(),
-        url: res.url,
-        status: res.status
-      }
+    const res = await fetchFromBackground(req, signal)
+    const classification = classifyResponse({
+      status: res.status,
+      headers: res.headers,
+      bodyText: typeof res.data === "string" ? res.data : undefined
     })
-    .catch((err) => {
-      cancelAbort?.()
-      // eslint-disable-next-line functional/no-throw-statements
-      throw err
-    })
+
+    if (classification === "ok") return res
+
+    if (classification === "cloudflare") {
+      await openFocusedTab(req.url).catch(() => undefined)
+      throw cloudflareChallengeError(req.url)
+    }
+
+    // Empty body / JavaScript gate: retry from a background tab on the
+    // target origin, then fail with the tab focused if still blocked.
+    return await runRequestInTab(req, fallbackFetch)
+  } finally {
+    cancelAbort?.()
+  }
 }
 
 onMessage<RequestOption, string>(

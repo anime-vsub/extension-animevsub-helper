@@ -34,6 +34,30 @@ Install for
 
 ~~Use them by calling `window.Http.get` or `window.Http.post` in your website~~
 
+## Cloudflare handling & tab fallback
+
+When a background fetch hits a bot wall, the extension reacts by
+classification (mirroring the Android app's WebView bypass detection):
+
+- **Cloudflare challenge** (`cf-mitigated: challenge`, "Just a moment",
+  `cf-challenge`/`ray-id` on an error status): the request is failed
+  with a `CLOUDFLARE_CHALLENGE` error and the target page is opened in a
+  new focused tab so the user can solve it manually.
+- **Empty body / JavaScript gate** (empty 200 body, `<title></title>`
+  shell, `_cf_chl_opt`): a background tab on the target origin is
+  opened, waited on, and the request is retried from inside that page.
+  If it is still blocked afterwards, the tab is focused and the
+  request fails the same way.
+
+For requests that can never work from the background, pass
+`forceTab: true` in the request options to always send from a
+background tab on the target origin, without any classification
+condition:
+
+```ts
+await Http.get({ url: "https://example.com/api", forceTab: true })
+```
+
 ## Development
 
 This project uses [Bun](https://bun.sh) as the package manager. Install Bun
