@@ -1,7 +1,5 @@
 /* eslint-disable camelcase */
 /* eslint-disable no-undef */
-import type { ArgumentsType } from "vitest"
-
 import type { RequestOption, RequestResponse } from "../../lib/background"
 import type { DetailCustomEvent_sendToInject } from "../../lib/contentScripts"
 import { base64ToArrayBuffer } from "../../lib/logic/base64ToArrayBuffer"
@@ -105,60 +103,6 @@ export const Http = <HttpType>{
   allowedRoot
 }
 
-export const tabsApi = JSON.parse(
-  document.documentElement.dataset.tabsApi ?? "false"
-) as boolean
-export function execTabs<
-  T extends
-    | "discard"
-    | "query"
-    | "reload"
-    | "connect"
-    | "discard"
-    | "duplicate"
-    // | "show"
-    // | "hide"
-    | "move"
-    | "remove"
-    | "update"
->(
-  type: T,
-  args: ArgumentsType<(typeof chrome.tabs)[T]>
-): Promise<Awaited<ReturnType<(typeof chrome.tabs)[T]>>> {
-  // eslint-disable-next-line functional/no-throw-statements
-  if (!tabsApi) throw new Error("Version extension not support tabs api.")
-
-  // eslint-disable-next-line @typescript-eslint/no-extra-parens
-  return new Promise<Awaited<ReturnType<(typeof chrome.tabs)[T]>>>(
-    (resolve, reject) => {
-      const id = randomUUID()
-      const handler = (({
-        detail
-      }: CustomEvent<{
-        id: string
-        ok: boolean
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        res: any
-      }>) => {
-        detail = decodeDetail(detail)
-        if (detail.id === id) {
-          if (detail.ok) resolve(detail.res)
-          else reject(detail.res)
-
-          document.removeEventListener("tabs:response", handler)
-        }
-      }) as EventListenerOrEventListenerObject
-      document.addEventListener("tabs:response", handler)
-
-      document.dispatchEvent(
-        new CustomEvent("tabs", {
-          detail: { id, type, args }
-        })
-      )
-    }
-  )
-}
-
 export const customReferer = JSON.parse(
   document.documentElement.dataset.customReferer ?? "false"
 ) as boolean
@@ -187,4 +131,3 @@ export function setReferrers(referrers: Record<string, string>) {
   })
 }
 
-export * from "./embed"

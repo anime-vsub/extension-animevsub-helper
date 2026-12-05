@@ -31,7 +31,6 @@ export async function getManifest() {
       }
     },
     permissions: [
-      "activeTab",
       "http://*/",
       "https://*/",
       "cookies",
@@ -50,17 +49,7 @@ export async function getManifest() {
         run_at: "document_start",
         js: ["./dist/contentScripts/index.global.js"]
       },
-      {
-        matches: ["<all_urls>"],
-        all_frames: true,
-        run_at: "document_start",
-        js: ["./dist/contentScripts/inject.global.js"]
-      }
     ],
-    web_accessible_resources: [
-      "dist/contentScripts/inject2.global.js",
-      "dist/contentScripts/embed.global.js"
-    ]
   }
 
   if (isDev) {

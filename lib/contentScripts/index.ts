@@ -65,37 +65,6 @@ document.addEventListener("http:aborted", (({
 }: CustomEvent<{ signalId: string }>) => {
   sendMessage("http:aborted", { signalId })
 }) as unknown as EventListenerOrEventListenerObject)
-document.addEventListener("tabs", (async ({
-  detail
-}: CustomEvent<{
-  id: string
-  type: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  args: any
-}>) => {
-  document.dispatchEvent(
-    new CustomEvent("tabs:response", {
-      detail: encodeDetail(
-        await sendMessage("tabs", detail)
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          .then((res: any) => {
-            return {
-              id: detail.id,
-              ok: true,
-              res
-            }
-          })
-          .catch((error) => {
-            return {
-              id: detail.id,
-              ok: false,
-              res: error
-            }
-          })
-      )
-    })
-  )
-}) as unknown as EventListenerOrEventListenerObject)
 document.addEventListener("set:referrers", (async ({
   detail
 }: CustomEvent<{
@@ -114,5 +83,4 @@ document.addEventListener("set:referrers", (async ({
 
 document.documentElement.dataset.httpVersion = version
 document.documentElement.dataset.httpAllow = JSON.stringify(true)
-document.documentElement.dataset.tabsApi = JSON.stringify(true)
 document.documentElement.dataset.customReferer = JSON.stringify(true)

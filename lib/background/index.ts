@@ -6,11 +6,9 @@ import { serialize } from "cookie"
 import browser from "webextension-polyfill"
 
 import referrersDefault from "../../map-referer.json"
-import { EXTRA } from "../env"
 import { arrayBufferToBase64 } from "../logic/arrayBufferToBase64"
 
 import { getReferrers } from "./logic/get-referrers"
-import { installEmbedRules } from "./logic/install-embed-rules"
 import { installReferrers } from "./logic/install-referers"
 
 // setup install rules default
@@ -21,20 +19,10 @@ const setup = Promise.all([
   )
 ])
 
-// The embed rules are optional: never let a failure here break the HTTP API.
-installEmbedRules().catch((error) => {
-  console.error("[AnimeVsub Helper] Failed to install embed rules:", error)
-})
-
 onMessage<Record<string, string>>("set:referrers", async ({ data }) => {
   await setup
   await installReferrers(data)
 })
-onMessage("get:HASH", async () => {
-  await setup
-  return EXTRA
-})
-
 export interface RequestResponse {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   headers: Record<string, any>
@@ -159,9 +147,16 @@ onMessage<RequestOption, string>(
   ({ data }): Promise<RequestResponse> => sendRequest(data)
 )
 
+// Only account endpoints (login/session handling in desktop-web) read the
+// synthesized set-cookie header; skip the cookies.getAll round-trip for
+// every other request.
 async function mergeSetCookie(headers: Headers, url: string) {
   // eslint-disable-next-line n/no-unsupported-features/es-builtins, @typescript-eslint/no-explicit-any
   const obj = Object.fromEntries((headers as unknown as any).entries())
+
+  // eslint-disable-next-line n/no-unsupported-features/node-builtins
+  if (!new URL(url).pathname.startsWith("/account/")) return obj
+
   obj["set-cookie"] = (await browser.cookies.getAll({ url }))
     .map((item) =>
       serialize(item.name, item.value, {
@@ -176,19 +171,6 @@ async function mergeSetCookie(headers: Headers, url: string) {
 
   return obj
 }
-
-// function auto fix
-onMessage<{
-  type: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  args: any
-}>("tabs", async ({ data }) => {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (browser.tabs as unknown as any)[data.type].apply(
-    browser.tabs,
-    data.args
-  )
-})
 
 async function setCookie(url: string, cookie: string) {
   return Promise.all(
