@@ -60,6 +60,19 @@ async function fetchInPage(spec: TabFetchSpec): Promise<RequestResponse> {
     headers["x-avs-pv"] = pageGlobals._avsPv
   if (typeof pageGlobals._avsSk === "string")
     headers["x-avs-sk"] = pageGlobals._avsSk
+  // The seg-key wrap key bound to this page load: the HTML fetched
+  // via fetch() carries a freshly rotated _avsKw, so only the page
+  // global matches the session the playlist was issued to.
+  if (typeof pageGlobals._avsKw === "string")
+    headers["x-avs-kw"] = pageGlobals._avsKw
+  // The player's fingerprint probe: segment (chunks) requests must
+  // carry it as X-Client-Env or the origin answers 403
+  // "Missing segment token".
+  const probe = pageGlobals._avsProbe as
+    | { envHash?: unknown }
+    | undefined
+  if (typeof probe?.envHash === "string")
+    headers["x-client-env"] = probe.envHash
 
   let data: string
   if (spec.responseType === "arraybuffer") {
@@ -105,14 +118,22 @@ async function execInMainWorld<T>(
     typeof chrome.scripting?.executeScript !== "function"
   )
     return undefined
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    world: "MAIN",
-    func,
-    args
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  } as any)
-  return results?.[0]?.result as T | undefined
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func,
+      args
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any)
+    return results?.[0]?.result as T | undefined
+  } catch {
+    // Frame is showing a browser error page (transient origin 5xx
+    // during navigation) or has no usable frame: report "no result"
+    // instead of leaking Chrome's "Frame with ID 0 is showing error
+    // page" to callers.
+    return undefined
+  }
 }
 
 async function isStillChallenging(tabId: number): Promise<boolean> {
@@ -188,7 +209,18 @@ interface OriginTabSession {
   tabId: number
   refs: number
   ready: Promise<boolean>
+  idleTimer?: ReturnType<typeof setTimeout>
+  /** URL the tab is currently anchored at (usually the player page). */
+  url: string
 }
+
+// Keep the origin tab (anchored at the first URL requested for the
+// origin, usually the player page) alive briefly after release so
+// follow-up requests (playlist, segments) run in the same page
+// context. Closing it immediately forced later requests onto fresh
+// tabs navigated straight to the target URL, whose missing player
+// context makes the server answer with a different payload variant.
+const SESSION_IDLE_MS = 120_000
 
 const originTabs = new Map<string, OriginTabSession>()
 
@@ -207,9 +239,26 @@ async function acquireOriginTab(
     session = {
       tabId: tab.id,
       refs: 0,
-      ready: waitForTabComplete(tab.id)
+      ready: waitForTabComplete(tab.id),
+      url: tabUrl
     }
     originTabs.set(origin, session)
+  } else if (
+    // A fresh player page request must reload the anchor tab so the
+    // harvested pv/token globals belong to this session; playlist
+    // and segment requests instead reuse the anchor page context.
+    session.url !== tabUrl &&
+    new URL(tabUrl).pathname.startsWith("/player/")
+  ) {
+    await chrome.tabs
+      .update(session.tabId, { url: tabUrl })
+      .catch(() => undefined)
+    session.url = tabUrl
+    session.ready = waitForTabComplete(session.tabId)
+  }
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer)
+    session.idleTimer = undefined
   }
   session.refs += 1
   const current = session
@@ -218,10 +267,11 @@ async function acquireOriginTab(
     ready: current.ready,
     release: async (keepFocused: boolean) => {
       current.refs -= 1
-      if (current.refs > 0) return
-      if (originTabs.get(origin) === current) originTabs.delete(origin)
-      if (!keepFocused)
-        await chrome.tabs.remove(current.tabId).catch(() => undefined)
+      if (current.refs > 0 || keepFocused) return
+      current.idleTimer = setTimeout(() => {
+        if (originTabs.get(origin) === current) originTabs.delete(origin)
+        void chrome.tabs.remove(current.tabId).catch(() => undefined)
+      }, SESSION_IDLE_MS)
     }
   }
 }
@@ -297,9 +347,21 @@ export async function runRequestInTab(
       throw cloudflareChallengeError(req.url)
     }
 
-    const viaTab = await executeRequestInTab(session.tabId, req).catch(
+    let viaTab = await executeRequestInTab(session.tabId, req).catch(
       () => undefined
     )
+    if (!viaTab) {
+      // The tab may have landed on a browser error page (transient
+      // origin 5xx): reload it once and retry before falling back
+      // to the plain background fetch.
+      await chrome.tabs
+        .update(session.tabId, { url: tabUrl })
+        .catch(() => undefined)
+      await waitForTabComplete(session.tabId)
+      viaTab = await executeRequestInTab(session.tabId, req).catch(
+        () => undefined
+      )
+    }
     const res = viaTab ?? (await fallbackFetch())
 
     const classification = classifyResponse({
