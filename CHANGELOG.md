@@ -1,3 +1,13 @@
+## [1.1.3](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.2...v1.1.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* **build:** normalize rule installs to promises for the DTS build ([e0c0090](https://github.com/anime-vsub/extension-animevsub-helper/commit/e0c009099a4788719d8ed75b4696832faa2adf5a))
+* **fetch:** tag adblocker-blocked background fetches ([b6e9890](https://github.com/anime-vsub/extension-animevsub-helper/commit/b6e98905eee6906f6a11a3e221294afec1e38eae))
+* **rules:** serialize dynamic-rule installs and fix allowlist entry ([13089a8](https://github.com/anime-vsub/extension-animevsub-helper/commit/13089a878f5d2939fc1ebb9dffb330daebd1590c))
+* **tab:** detect provider adblock warning in the player tab ([016d0d7](https://github.com/anime-vsub/extension-animevsub-helper/commit/016d0d7a928e3fc8a2491f33680a527a85b6be72))
+
 ## [1.1.2](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.1...v1.1.2) (2026-12-08)
 
 
