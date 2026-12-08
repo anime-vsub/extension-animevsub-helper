@@ -108,13 +108,29 @@ async function fetchFromBackground(
 
   if (headers?.["c-cookie"]) await setCookie(url, headers["c-cookie"])
 
-  const res = await fetch(url, {
-    headers: new Headers(headers),
-    credentials: "include",
-    signal,
-    method,
-    body: form
-  })
+  let res: Response
+  try {
+    res = await fetch(url, {
+      headers: new Headers(headers),
+      credentials: "include",
+      signal,
+      method,
+      body: form
+    })
+  } catch (err) {
+    // A network-level rejection here (ERR_BLOCKED_BY_CLIENT from
+    // another extension's declarativeNetRequest rules, e.g. an
+    // adblocker) surfaces as a generic TypeError. Tag it so the
+    // app can tell the user to whitelist instead of showing a
+    // bare 403/network failure.
+    if (err instanceof TypeError) {
+      throw Object.assign(
+        new Error(`ERR_ADBLOCK_BLOCKED: ${err.message} (${url})`),
+        { code: "ERR_ADBLOCK_BLOCKED" }
+      )
+    }
+    throw err
+  }
 
   return {
     headers: await mergeSetCookie(res.headers, res.url),
