@@ -1,3 +1,10 @@
+## [1.1.2](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.1...v1.1.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **tab-request:** detect JS-gate shells and activate tab during challenge ([977d0fc](https://github.com/anime-vsub/extension-animevsub-helper/commit/977d0fc351e4ae444d2e0f7dd9de4e613e387a07))
+
 ## [1.1.1](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.0...v1.1.1) (2026-12-08)
 
 
