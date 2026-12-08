@@ -22,12 +22,14 @@ import { openFocusedTab, runRequestInTab } from "./logic/tab-request"
 // dependency (tab transport works without them).
 const setup = Promise.all(
   [
-    installReferrers(referrersDefault),
+    // installReferrers returns a plain uninstall function on the
+    // MV2 path, so normalize to promises before attaching .catch.
+    Promise.resolve(installReferrers(referrersDefault)),
     getReferrers().then((referrers) =>
       installReferrers(referrers as Record<string, string>)
     )
   ].map((p) =>
-    p.catch((err) => {
+    p.catch((err: unknown) => {
       console.warn("[ext] installReferrers failed, continuing", err)
     })
   )
