@@ -11,7 +11,7 @@ import type { RequestOption, RequestResponse } from "../index"
 // wait for the page to load, then poll until the challenge markers are
 // gone (managed challenges usually clear themselves within seconds).
 const LOAD_TIMEOUT_MS = 30_000
-const CHALLENGE_POLL_TIMEOUT_MS = 15_000
+const CHALLENGE_POLL_TIMEOUT_MS = 45_000
 const CHALLENGE_POLL_INTERVAL_MS = 1_000
 
 type TabBodySpec =
@@ -97,7 +97,11 @@ function readChallengeInPage(): boolean {
     document.title.includes("Just a moment") ||
     text.includes("cf-challenge") ||
     text.includes("ray-id") ||
-    document.querySelector(".captcha-placeholder") !== null
+    document.querySelector(".captcha-placeholder") !== null ||
+    // JS-gate shell: empty title + empty body while the challenge
+    // script is still running (a served playlist/text page has
+    // body text, so this does not false-positive on real content).
+    (document.title === "" && text.trim() === "")
   )
 }
 
@@ -157,8 +161,17 @@ async function waitForChallengeCleared(
   timeoutMs = CHALLENGE_POLL_TIMEOUT_MS
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
+  let activated = false
   const poll = async (): Promise<boolean> => {
     if (!(await isStillChallenging(tabId))) return true
+    // Background tabs throttle the challenge script's timers and
+    // network proof; activating the tab lets it pass on its own.
+    if (!activated) {
+      activated = true
+      await chrome.tabs
+        .update(tabId, { active: true })
+        .catch(() => undefined)
+    }
     if (Date.now() >= deadline) return false
     await delay(CHALLENGE_POLL_INTERVAL_MS)
     return poll()
