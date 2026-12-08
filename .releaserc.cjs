@@ -18,7 +18,8 @@ module.exports = {
       {
         prepareCmd:
           "node scripts/bump-version.mjs ${nextRelease.version} && bun install --lockfile-only && bun run pack",
-        publishCmd: "cd npm && npm publish --provenance --access public",
+        publishCmd:
+          "cd npm && npm publish --provenance --access public || echo \"::warning::npm publish failed, continuing without blocking release\"",
       },
     ],
     [
