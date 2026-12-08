@@ -16,12 +16,19 @@ import { installReferrers } from "./logic/install-referers"
 import { openFocusedTab, runRequestInTab } from "./logic/tab-request"
 
 // setup install rules default
+// Rule-install failures must never reject `setup`: every background
+// fetch awaits it, and the rules are an optimization, not a hard
+// dependency (tab transport works without them).
 const setup = Promise.all([
   installReferrers(referrersDefault),
   getReferrers().then((referrers) =>
     installReferrers(referrers as Record<string, string>)
   )
-])
+].map((p) =>
+  p.catch((err) => {
+    console.warn("[ext] installReferrers failed, continuing", err)
+  })
+))
 
 onMessage<Record<string, string>>("set:referrers", async ({ data }) => {
   await setup

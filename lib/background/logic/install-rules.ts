@@ -11,8 +11,16 @@ const ResourceType = {
   IMAGE: "image",
   MEDIA: "media"
 } as const
-export async function installRules(rules: chrome.declarativeNetRequest.Rule[]) {
-  if (__MV3__) {
+// Serialize MV3 installs: concurrent uninstall/add sequences with
+// overlapping rule ids make Chrome fail the whole batch with
+// "Internal error while updating dynamic rules".
+// eslint-disable-next-line functional/no-let
+let installQueue: Promise<unknown> = Promise.resolve()
+
+export function installRules(rules: chrome.declarativeNetRequest.Rule[]) {
+  if (!__MV3__) return installRulesMV2(rules)
+
+  const run = async () => {
     const ruleIds = rules.map((item) => item.id)
 
     const uninstall = () =>
@@ -25,24 +33,29 @@ export async function installRules(rules: chrome.declarativeNetRequest.Rule[]) {
     })
 
     return uninstall
-  } else {
-    rules.forEach((rule) => {
-      // eslint-disable-next-line functional/no-let
-      let rules = storeRulesMV2.get(rule.condition.urlFilter!)
-      if (!rules) storeRulesMV2.set(rule.condition.urlFilter!, (rules = []))
-
-      rules.push(rule)
-    })
-
-    const uninstall = () => {
-      rules.forEach((rule) => {
-        const rules = storeRulesMV2.get(rule.condition.urlFilter!)
-        if (rules) rules.splice(rules.indexOf(rule) >>> 0, 1)
-      })
-    }
-    registerMV2()
-    return uninstall
   }
+  const next = installQueue.then(run, run)
+  installQueue = next.catch(() => undefined)
+  return next
+}
+
+function installRulesMV2(rules: chrome.declarativeNetRequest.Rule[]) {
+  rules.forEach((rule) => {
+    // eslint-disable-next-line functional/no-let
+    let rules = storeRulesMV2.get(rule.condition.urlFilter!)
+    if (!rules) storeRulesMV2.set(rule.condition.urlFilter!, (rules = []))
+
+    rules.push(rule)
+  })
+
+  const uninstall = () => {
+    rules.forEach((rule) => {
+      const rules = storeRulesMV2.get(rule.condition.urlFilter!)
+      if (rules) rules.splice(rules.indexOf(rule) >>> 0, 1)
+    })
+  }
+  registerMV2()
+  return uninstall
 }
 
 // eslint-disable-next-line functional/no-let

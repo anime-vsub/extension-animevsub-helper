@@ -103,12 +103,22 @@ const MEDIA_CORS_RULE: chrome.declarativeNetRequest.Rule = {
   }
 }
 
+// The two static rules below must be installed exactly once:
+// installReferrers runs for both the default and stored referer
+// sets at startup, and re-adding ids 990001/990002 in the second
+// call races the first call's uninstall/add sequence.
+// eslint-disable-next-line functional/no-let
+let staticRulesInstalled = false
+
 export function installReferrers(referers: Record<string, string>) {
   const rules = Object.entries(referers).reduce((rules, [name, value]) => {
     rules.push(...createRule(name, value))
     return rules
   }, [] as chrome.declarativeNetRequest.Rule[])
-  rules.push(PLAYER_FETCH_RULE, MEDIA_CORS_RULE)
+  if (!staticRulesInstalled) {
+    staticRulesInstalled = true
+    rules.push(PLAYER_FETCH_RULE, MEDIA_CORS_RULE)
+  }
   if (__DEV__) console.log(rules)
   return installRules(rules)
 }
