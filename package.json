@@ -18,10 +18,8 @@
     "test": "bun run --workspaces --if-present test",
     "build": "bun run --workspaces --if-present build",
     "pack": "bun run build && bun run --workspaces --if-present pack",
-    "release:mv2": "bun run --cwd manifest-v2 release",
-    "release:mv3": "bun run --cwd manifest-v3 release",
-    "npm": "cd npm && bun publish",
-    "release": "bumpp package.json manifest-v2/package.json manifest-v3/package.json npm/package.json --commit --push --tag --all --execute \"bun install --lockfile-only\" && bun run npm"
+    "release": "semantic-release",
+    "release:dry": "semantic-release --dry-run"
   },
   "devDependencies": {
     "@ffflorian/jszip-cli": "^3.4.1",
@@ -42,9 +40,11 @@
     "typescript": "^5.2.2",
     "vite": "4.5.0",
     "vitest": "^0.34.6",
-    "web-ext": "^7.2.0"
+    "web-ext": "^7.2.0",
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/exec": "^7.1.0",
+    "@semantic-release/git": "^10.0.1",
+    "semantic-release": "^24.2.9"
   },
-  "dependencies": {
-    "bumpp": "^10.1.0"
-  }
+  "dependencies": {}
 }
