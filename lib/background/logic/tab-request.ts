@@ -262,6 +262,66 @@ const SESSION_IDLE_MS = 120_000
 
 const originTabs = new Map<string, OriginTabSession>()
 
+// The service worker can be terminated while anchor tabs are open,
+// losing the in-memory session map (and its idle-close timers) and
+// orphaning those tabs forever — every later play after a worker
+// restart would leave another tab behind. Track anchor tab ids in
+// session storage and close leftovers from a previous instance on
+// startup.
+const ANCHOR_IDS_KEY = "avsAnchorTabIds"
+
+function anchorStorageArea(): typeof chrome.storage.session | undefined {
+  return chrome.storage?.session ?? chrome.storage.local
+}
+
+async function loadAnchorIds(): Promise<number[]> {
+  try {
+    const area = anchorStorageArea()
+    if (!area) return []
+    const result = await area.get(ANCHOR_IDS_KEY)
+    const value = result[ANCHOR_IDS_KEY]
+    return Array.isArray(value)
+      ? value.filter((id) => typeof id === "number")
+      : []
+  } catch {
+    return []
+  }
+}
+
+async function saveAnchorIds(ids: number[]): Promise<void> {
+  try {
+    await anchorStorageArea()?.set({ [ANCHOR_IDS_KEY]: ids })
+  } catch {
+    // Storage unavailable; cleanup is best-effort.
+  }
+}
+
+async function trackAnchorTab(tabId: number): Promise<void> {
+  const ids = await loadAnchorIds()
+  if (!ids.includes(tabId)) {
+    ids.push(tabId)
+    await saveAnchorIds(ids)
+  }
+}
+
+async function untrackAnchorTab(tabId: number): Promise<void> {
+  const ids = await loadAnchorIds()
+  await saveAnchorIds(ids.filter((id) => id !== tabId))
+}
+
+void (async () => {
+  const orphanIds = await loadAnchorIds()
+  if (!orphanIds.length) return
+  await saveAnchorIds([])
+  for (const tabId of orphanIds) {
+    try {
+      await chrome.tabs.remove(tabId)
+    } catch {
+      // Already closed.
+    }
+  }
+})()
+
 async function acquireOriginTab(
   origin: string,
   tabUrl: string
@@ -281,6 +341,7 @@ async function acquireOriginTab(
       url: tabUrl
     }
     originTabs.set(origin, session)
+    void trackAnchorTab(tab.id)
   } else if (
     // A fresh player page request must reload the anchor tab so the
     // harvested pv/token globals belong to this session; playlist
@@ -308,6 +369,7 @@ async function acquireOriginTab(
       if (current.refs > 0 || keepFocused) return
       current.idleTimer = setTimeout(() => {
         if (originTabs.get(origin) === current) originTabs.delete(origin)
+        void untrackAnchorTab(current.tabId)
         void chrome.tabs.remove(current.tabId).catch(() => undefined)
       }, SESSION_IDLE_MS)
     }
