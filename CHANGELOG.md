@@ -1,3 +1,10 @@
+## [1.1.1](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.0...v1.1.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* allow skip npm release ([a0f5b7c](https://github.com/anime-vsub/extension-animevsub-helper/commit/a0f5b7cbfbfd988d1e9f97c9a65309e724a6f16d))
+
 # [1.1.0](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.0.50...v1.1.0) (2026-12-08)
 
 
