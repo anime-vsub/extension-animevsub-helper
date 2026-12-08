@@ -27,7 +27,8 @@ export async function getManifest() {
       "scripting",
       "cookies",
       "declarativeNetRequest",
-      "storage"
+      "storage",
+      "alarms"
     ],
     host_permissions: ["*://*/*"],
     content_scripts: [

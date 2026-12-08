@@ -14,6 +14,11 @@ import type { RequestOption, RequestResponse } from "../index"
 const LOAD_TIMEOUT_MS = 30_000
 const CHALLENGE_POLL_TIMEOUT_MS = 45_000
 const CHALLENGE_POLL_INTERVAL_MS = 1_000
+// Hard ceiling for the whole tab transport: without it, a request
+// whose challenge never clears (or whose origin tab lands on an
+// error page) leaves the page's bridge call pending forever and
+// playback appears frozen with no error and no retry.
+const TAB_REQUEST_TIMEOUT_MS = 20_000
 
 type TabBodySpec =
   | { kind: "none" }
@@ -139,13 +144,19 @@ async function execInMainWorld<T>(
   )
     return undefined
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func,
-      args
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any)
+    const execTimeout = new Promise<undefined>((resolve) =>
+      setTimeout(() => resolve(undefined), 10_000)
+    )
+    const results = await Promise.race([
+      chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func,
+        args
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any),
+      execTimeout
+    ])
     return results?.[0]?.result as T | undefined
   } catch {
     // Frame is showing a browser error page (transient origin 5xx
@@ -258,7 +269,13 @@ interface OriginTabSession {
 // context. Closing it immediately forced later requests onto fresh
 // tabs navigated straight to the target URL, whose missing player
 // context makes the server answer with a different payload variant.
-const SESSION_IDLE_MS = 120_000
+// After a successful tab harvest the anchor tab has done its job:
+// close it promptly instead of letting it linger. Note Chrome
+// clamps alarm delays to a ~30s minimum, so this is effectively
+// ~30s (the setTimeout fallback only applies while the worker
+// happens to stay alive). Tabs kept open for manual challenge /
+// adblock handling are excluded.
+const SESSION_CLOSE_AFTER_USE_MS = 3_000
 
 const originTabs = new Map<string, OriginTabSession>()
 
@@ -322,7 +339,86 @@ void (async () => {
   }
 })()
 
+// Durable close timer: setTimeout dies with the service worker,
+// so successful harvests scheduled their close via alarms instead.
+// The alarm is (re)created on release and cleared when the tab is
+// re-acquired; firing removes the anchor tab even if the worker
+// was terminated in between.
+const CLOSE_ANCHOR_ALARM = "avsCloseAnchorTab"
+
+function scheduleAnchorClose(tabId: number): void {
+  try {
+    chrome.alarms?.create(CLOSE_ANCHOR_ALARM, {
+      delayInMinutes: SESSION_CLOSE_AFTER_USE_MS / 60000,
+      // @ts-expect-error carrying the tab id for the handler
+      tabId
+    })
+  } catch {
+    // alarms unavailable (older MV2 builds): setTimeout path covers it
+  }
+}
+
+function cancelAnchorClose(): void {
+  try {
+    void chrome.alarms?.clear(CLOSE_ANCHOR_ALARM)
+  } catch {
+    // ignore
+  }
+}
+
+try {
+  chrome.alarms?.onAlarm.addListener(async (alarm) => {
+    if (alarm.name !== CLOSE_ANCHOR_ALARM) return
+    // @ts-expect-error tabId stashed at creation time
+    const tabId = alarm.tabId as number | undefined
+    if (typeof tabId !== "number") return
+    const ids = await loadAnchorIds()
+    if (!ids.includes(tabId)) return
+    await saveAnchorIds(ids.filter((id) => id !== tabId))
+    if (originTabs.get("https://storage.googleapiscdn.com")?.tabId === tabId) {
+      originTabs.delete("https://storage.googleapiscdn.com")
+    }
+    try {
+      await chrome.tabs.remove(tabId)
+    } catch {
+      // Already closed.
+    }
+  })
+} catch {
+  // alarms unavailable: orphan cleanup on startup still applies
+}
+
 async function acquireOriginTab(
+  origin: string,
+  tabUrl: string
+): Promise<{
+  tabId: number
+  ready: Promise<boolean>
+  release: (keepFocused: boolean) => Promise<void>
+}> {
+  // Hard ceiling on tab creation/reload: chrome.tabs.create/update
+  // have no timeout of their own and a wedged call would otherwise
+  // leave session.ready (and every caller awaiting it) pending
+  // forever.
+  let acquireTimer: ReturnType<typeof setTimeout> | undefined
+  const acquireTimeout = new Promise<never>((_resolve, reject) => {
+    acquireTimer = setTimeout(() => {
+      reject(
+        new Error(`Acquiring origin tab timed out after ${LOAD_TIMEOUT_MS}ms: ${tabUrl}`)
+      )
+    }, LOAD_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([
+      acquireOriginTabInner(origin, tabUrl),
+      acquireTimeout
+    ])
+  } finally {
+    if (acquireTimer) clearTimeout(acquireTimer)
+  }
+}
+
+async function acquireOriginTabInner(
   origin: string,
   tabUrl: string
 ): Promise<{
@@ -359,6 +455,7 @@ async function acquireOriginTab(
     clearTimeout(session.idleTimer)
     session.idleTimer = undefined
   }
+  cancelAnchorClose()
   session.refs += 1
   const current = session
   return {
@@ -366,12 +463,18 @@ async function acquireOriginTab(
     ready: current.ready,
     release: async (keepFocused: boolean) => {
       current.refs -= 1
-      if (current.refs > 0 || keepFocused) return
+      if (keepFocused) return
+      if (current.refs > 0) return
+      // Successful harvest: close promptly (3s grace for
+      // back-to-back requests on the same origin) instead of
+      // keeping the anchor tab around for the full idle window.
+      // keepFocused tabs stay open for manual challenge solving.
+      scheduleAnchorClose(current.tabId)
       current.idleTimer = setTimeout(() => {
         if (originTabs.get(origin) === current) originTabs.delete(origin)
         void untrackAnchorTab(current.tabId)
         void chrome.tabs.remove(current.tabId).catch(() => undefined)
-      }, SESSION_IDLE_MS)
+      }, SESSION_CLOSE_AFTER_USE_MS)
     }
   }
 }
@@ -429,6 +532,28 @@ export async function runRequestInTab(
   req: RequestOption,
   fallbackFetch: () => Promise<RequestResponse>
 ): Promise<RequestResponse> {
+  const work = runRequestInTabInner(req, fallbackFetch)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new Error(
+          `Tab request timed out after ${TAB_REQUEST_TIMEOUT_MS}ms: ${req.url}`
+        )
+      )
+    }, TAB_REQUEST_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function runRequestInTabInner(
+  req: RequestOption,
+  fallbackFetch: () => Promise<RequestResponse>
+): Promise<RequestResponse> {
   // eslint-disable-next-line n/no-unsupported-features/node-builtins
   const origin = new URL(req.url).origin
   const method = (req.method ?? "GET").toUpperCase()
@@ -470,7 +595,7 @@ export async function runRequestInTab(
       await chrome.tabs
         .update(session.tabId, { url: tabUrl })
         .catch(() => undefined)
-      await waitForTabComplete(session.tabId)
+      await waitForTabComplete(session.tabId).catch(() => false)
       viaTab = await executeRequestInTab(session.tabId, req).catch(
         () => undefined
       )
