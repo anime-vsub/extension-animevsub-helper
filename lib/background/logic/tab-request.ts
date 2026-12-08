@@ -2,6 +2,7 @@
 /* eslint-disable functional/no-let, functional/no-loop-statements */
 
 import {
+  adblockBlockedError,
   classifyResponse,
   cloudflareChallengeError
 } from "../../logic/detect-challenge"
@@ -68,9 +69,7 @@ async function fetchInPage(spec: TabFetchSpec): Promise<RequestResponse> {
   // The player's fingerprint probe: segment (chunks) requests must
   // carry it as X-Client-Env or the origin answers 403
   // "Missing segment token".
-  const probe = pageGlobals._avsProbe as
-    | { envHash?: unknown }
-    | undefined
+  const probe = pageGlobals._avsProbe as { envHash?: unknown } | undefined
   if (typeof probe?.envHash === "string")
     headers["x-client-env"] = probe.envHash
 
@@ -106,6 +105,23 @@ function readChallengeInPage(): boolean {
 }
 
 const READ_CHALLENGE_CODE = `(${readChallengeInPage.toString()})()`
+
+// Mirrors ADBLOCK_WARNING_MARKERS in ../../logic/detect-challenge.
+// Self-contained for the same executeScript reason as above.
+function readAdblockWarningInPage(): boolean {
+  const text = (document.body?.innerText ?? "").toLowerCase()
+  return (
+    text.includes("adblock") ||
+    text.includes("ad-block") ||
+    text.includes("ad blocker") ||
+    text.includes("chặn quảng cáo") ||
+    text.includes("trình chặn quảng cáo") ||
+    text.includes("please whitelist") ||
+    text.includes("disable your blocker")
+  )
+}
+
+const READ_ADBLOCK_CODE = `(${readAdblockWarningInPage.toString()})()`
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -156,6 +172,20 @@ async function isStillChallenging(tabId: number): Promise<boolean> {
   }
 }
 
+async function hasAdblockWarning(tabId: number): Promise<boolean> {
+  const main = await execInMainWorld<boolean>(tabId, readAdblockWarningInPage)
+  if (main !== undefined) return main
+
+  try {
+    const [value] = await chrome.tabs.executeScript(tabId, {
+      code: READ_ADBLOCK_CODE
+    })
+    return value ?? false
+  } catch {
+    return false
+  }
+}
+
 async function waitForChallengeCleared(
   tabId: number,
   timeoutMs = CHALLENGE_POLL_TIMEOUT_MS
@@ -168,9 +198,7 @@ async function waitForChallengeCleared(
     // network proof; activating the tab lets it pass on its own.
     if (!activated) {
       activated = true
-      await chrome.tabs
-        .update(tabId, { active: true })
-        .catch(() => undefined)
+      await chrome.tabs.update(tabId, { active: true }).catch(() => undefined)
     }
     if (Date.now() >= deadline) return false
     await delay(CHALLENGE_POLL_INTERVAL_MS)
@@ -193,10 +221,7 @@ function waitForTabComplete(
       chrome.tabs.onRemoved.removeListener(onRemoved)
       resolve(value)
     }
-    const onUpdated = (
-      id: number,
-      info: chrome.tabs.TabChangeInfo
-    ) => {
+    const onUpdated = (id: number, info: chrome.tabs.TabChangeInfo) => {
       if (id === tabId && info.status === "complete") finish(true)
     }
     const onRemoved = (id: number) => {
@@ -360,6 +385,19 @@ export async function runRequestInTab(
       throw cloudflareChallengeError(req.url)
     }
 
+    // The provider player page overlays an anti-adblock warning and
+    // never initializes its pv/token globals when an adblocker
+    // blocks its ad script. Surface that directly instead of
+    // letting the fetch fail downstream as a bare 403.
+    if (await hasAdblockWarning(session.tabId)) {
+      keepFocused = true
+      await focusTab(session.tabId)
+      throw adblockBlockedError(
+        req.url,
+        `ERR_ADBLOCK_BLOCKED: ${origin} shows an adblock warning in the player tab; whitelist ${origin} in the adblocker and retry: ${req.url}`
+      )
+    }
+
     let viaTab = await executeRequestInTab(session.tabId, req).catch(
       () => undefined
     )
@@ -385,6 +423,12 @@ export async function runRequestInTab(
     if (classification !== "ok") {
       keepFocused = true
       await focusTab(session.tabId)
+      if (await hasAdblockWarning(session.tabId)) {
+        throw adblockBlockedError(
+          req.url,
+          `ERR_ADBLOCK_BLOCKED: ${origin} shows an adblock warning in the player tab; whitelist ${origin} in the adblocker and retry: ${req.url}`
+        )
+      }
       throw cloudflareChallengeError(
         req.url,
         classification === "cloudflare"

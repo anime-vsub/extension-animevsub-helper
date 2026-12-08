@@ -7,6 +7,7 @@ import browser from "webextension-polyfill"
 import referrersDefault from "../../map-referer.json"
 import { arrayBufferToBase64 } from "../logic/arrayBufferToBase64"
 import {
+  adblockBlockedError,
   classifyResponse,
   cloudflareChallengeError
 } from "../logic/detect-challenge"
@@ -19,16 +20,18 @@ import { openFocusedTab, runRequestInTab } from "./logic/tab-request"
 // Rule-install failures must never reject `setup`: every background
 // fetch awaits it, and the rules are an optimization, not a hard
 // dependency (tab transport works without them).
-const setup = Promise.all([
-  installReferrers(referrersDefault),
-  getReferrers().then((referrers) =>
-    installReferrers(referrers as Record<string, string>)
+const setup = Promise.all(
+  [
+    installReferrers(referrersDefault),
+    getReferrers().then((referrers) =>
+      installReferrers(referrers as Record<string, string>)
+    )
+  ].map((p) =>
+    p.catch((err) => {
+      console.warn("[ext] installReferrers failed, continuing", err)
+    })
   )
-].map((p) =>
-  p.catch((err) => {
-    console.warn("[ext] installReferrers failed, continuing", err)
-  })
-))
+)
 
 onMessage<Record<string, string>>("set:referrers", async ({ data }) => {
   await setup
@@ -124,9 +127,9 @@ async function fetchFromBackground(
     // app can tell the user to whitelist instead of showing a
     // bare 403/network failure.
     if (err instanceof TypeError) {
-      throw Object.assign(
-        new Error(`ERR_ADBLOCK_BLOCKED: ${err.message} (${url})`),
-        { code: "ERR_ADBLOCK_BLOCKED" }
+      throw adblockBlockedError(
+        url,
+        `ERR_ADBLOCK_BLOCKED: ${err.message} (${url})`
       )
     }
     throw err

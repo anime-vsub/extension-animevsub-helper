@@ -38,8 +38,7 @@ export function classifyResponse({
   const lowerBody = body.toLowerCase()
   const contentType = headers["content-type"] ?? ""
 
-  if ((headers["cf-mitigated"] ?? "").includes("challenge"))
-    return "cloudflare"
+  if ((headers["cf-mitigated"] ?? "").includes("challenge")) return "cloudflare"
 
   if (
     status >= 403 &&
@@ -77,6 +76,38 @@ export function cloudflareChallengeError(
 ): Error {
   return Object.assign(new Error(message), {
     code: CLOUDFLARE_CHALLENGE_CODE,
+    url
+  })
+}
+
+export const ADBLOCK_BLOCKED_CODE = "ERR_ADBLOCK_BLOCKED"
+
+// Visible-text markers of a provider anti-adblock interstitial. The
+// player origin (storage.googleapiscdn.com) loads an ad script and
+// overlays a warning instead of initializing the player when an
+// adblocker blocks it, so the tab transport sees no player globals
+// and the app only surfaces a bare 403.
+const ADBLOCK_WARNING_MARKERS = [
+  "adblock",
+  "ad-block",
+  "ad blocker",
+  "chặn quảng cáo",
+  "trình chặn quảng cáo",
+  "please whitelist",
+  "disable your blocker"
+] as const
+
+export function looksLikeAdblockWarning(text: string): boolean {
+  const lowerText = text.toLowerCase()
+  return ADBLOCK_WARNING_MARKERS.some((marker) => lowerText.includes(marker))
+}
+
+export function adblockBlockedError(
+  url: string,
+  message = `${ADBLOCK_BLOCKED_CODE}: request blocked by an adblocker: ${url}`
+): Error {
+  return Object.assign(new Error(message), {
+    code: ADBLOCK_BLOCKED_CODE,
     url
   })
 }
