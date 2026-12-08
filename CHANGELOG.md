@@ -1,3 +1,10 @@
+## [1.1.4](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.3...v1.1.4) (2026-12-08)
+
+
+### Bug Fixes
+
+* **tab:** close orphaned anchor tabs after service worker restart ([1223552](https://github.com/anime-vsub/extension-animevsub-helper/commit/12235523ac2dd66ef49b24b0a7243b53a570aee0))
+
 ## [1.1.3](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.2...v1.1.3) (2026-12-08)
 
 
