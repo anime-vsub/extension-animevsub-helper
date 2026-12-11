@@ -136,20 +136,23 @@ async function execInMainWorld<T>(
   tabId: number,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   func: (...args: any[]) => unknown,
-  args: unknown[] = []
+  args: unknown[] = [],
+  frameId?: number,
+  timeoutMs = 10_000
 ): Promise<T | undefined> {
   if (
     typeof chrome === "undefined" ||
     typeof chrome.scripting?.executeScript !== "function"
   )
     return undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const execTimeout = new Promise<undefined>((resolve) =>
-      setTimeout(() => resolve(undefined), 10_000)
-    )
+    const execTimeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs)
+    })
     const results = await Promise.race([
       chrome.scripting.executeScript({
-        target: { tabId },
+        target: { tabId, frameIds: [frameId ?? 0] },
         world: "MAIN",
         func,
         args
@@ -164,11 +167,13 @@ async function execInMainWorld<T>(
     // instead of leaking Chrome's "Frame with ID 0 is showing error
     // page" to callers.
     return undefined
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 
-async function isStillChallenging(tabId: number): Promise<boolean> {
-  const main = await execInMainWorld<boolean>(tabId, readChallengeInPage)
+async function isStillChallenging(tabId: number, frameId?: number): Promise<boolean> {
+  const main = await execInMainWorld<boolean>(tabId, readChallengeInPage, [], frameId)
   if (main !== undefined) return main
 
   // MV2 fallback: tabs.executeScript has no MAIN world, but reading the
@@ -183,8 +188,8 @@ async function isStillChallenging(tabId: number): Promise<boolean> {
   }
 }
 
-async function hasAdblockWarning(tabId: number): Promise<boolean> {
-  const main = await execInMainWorld<boolean>(tabId, readAdblockWarningInPage)
+async function hasAdblockWarning(tabId: number, frameId?: number): Promise<boolean> {
+  const main = await execInMainWorld<boolean>(tabId, readAdblockWarningInPage, [], frameId)
   if (main !== undefined) return main
 
   try {
@@ -199,12 +204,13 @@ async function hasAdblockWarning(tabId: number): Promise<boolean> {
 
 async function waitForChallengeCleared(
   tabId: number,
+  frameId: number | undefined,
   timeoutMs = CHALLENGE_POLL_TIMEOUT_MS
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   let activated = false
   const poll = async (): Promise<boolean> => {
-    if (!(await isStillChallenging(tabId))) return true
+    if (!(await isStillChallenging(tabId, frameId))) return true
     // Background tabs throttle the challenge script's timers and
     // network proof; activating the tab lets it pass on its own.
     if (!activated) {
@@ -261,6 +267,21 @@ interface OriginTabSession {
   idleTimer?: ReturnType<typeof setTimeout>
   /** URL the tab is currently anchored at (usually the player page). */
   url: string
+  /**
+   * Frame id of the embedded player iframe, once it has loaded.
+   * The provider serves the player only inside a frame, so the
+   * anchor tab itself stays on a host page the extension can
+   * inject into and the player is embedded in a child frame;
+   * fetch/harvest run in that frame.
+   */
+  frameId?: number
+  /**
+   * Resolve with the embedded frame id once the frame has loaded
+   * (or a short timeout elapses). Callers must await this instead
+   * of reading a frameId captured when the session was acquired:
+   * embedding finishes asynchronously after acquisition returns.
+   */
+  frameReady?: Promise<number | undefined>
 }
 
 // Keep the origin tab (anchored at the first URL requested for the
@@ -326,6 +347,7 @@ async function untrackAnchorTab(tabId: number): Promise<void> {
   await saveAnchorIds(ids.filter((id) => id !== tabId))
 }
 
+// eslint-disable-next-line no-void
 void (async () => {
   const orphanIds = await loadAnchorIds()
   if (!orphanIds.length) return
@@ -348,19 +370,24 @@ const CLOSE_ANCHOR_ALARM = "avsCloseAnchorTab"
 
 function scheduleAnchorClose(tabId: number): void {
   try {
-    chrome.alarms?.create(CLOSE_ANCHOR_ALARM, {
-      delayInMinutes: SESSION_CLOSE_AFTER_USE_MS / 60000,
-      // @ts-expect-error carrying the tab id for the handler
-      tabId
+    // AlarmCreateInfo has no tabId field; carry it in the name
+    // suffix so the handler can recover it after a worker restart.
+    chrome.alarms?.create(`${CLOSE_ANCHOR_ALARM}:${tabId}`, {
+      delayInMinutes: SESSION_CLOSE_AFTER_USE_MS / 60000
     })
   } catch {
     // alarms unavailable (older MV2 builds): setTimeout path covers it
   }
 }
 
-function cancelAnchorClose(): void {
+function cancelAnchorClose(tabId?: number): void {
   try {
+    // eslint-disable-next-line no-void
     void chrome.alarms?.clear(CLOSE_ANCHOR_ALARM)
+    if (tabId !== undefined) {
+      // eslint-disable-next-line no-void
+      void chrome.alarms?.clear(`${CLOSE_ANCHOR_ALARM}:${tabId}`)
+    }
   } catch {
     // ignore
   }
@@ -368,16 +395,14 @@ function cancelAnchorClose(): void {
 
 try {
   chrome.alarms?.onAlarm.addListener(async (alarm) => {
-    if (alarm.name !== CLOSE_ANCHOR_ALARM) return
-    // @ts-expect-error tabId stashed at creation time
-    const tabId = alarm.tabId as number | undefined
-    if (typeof tabId !== "number") return
+    if (!alarm.name.startsWith(`${CLOSE_ANCHOR_ALARM}:`)) return
+    const tabId = Number(alarm.name.slice(CLOSE_ANCHOR_ALARM.length + 1))
+    if (!Number.isFinite(tabId)) return
     const ids = await loadAnchorIds()
     if (!ids.includes(tabId)) return
     await saveAnchorIds(ids.filter((id) => id !== tabId))
-    if (originTabs.get("https://storage.googleapiscdn.com")?.tabId === tabId) {
+    if (originTabs.get("https://storage.googleapiscdn.com")?.tabId === tabId)
       originTabs.delete("https://storage.googleapiscdn.com")
-    }
     try {
       await chrome.tabs.remove(tabId)
     } catch {
@@ -388,12 +413,156 @@ try {
   // alarms unavailable: orphan cleanup on startup still applies
 }
 
+// Embed the provider player in an iframe hosted on a page the
+// extension can inject into. A top-level navigation to /player/*
+// is rejected by the origin ("Video chỉ phát trong iframe" /
+// frame-only player), and a cross-origin fetch from the app page
+// has no player globals to harvest. This runs in the MAIN world of
+// the anchor tab and polls until the frame reports loaded (or a
+// short timeout).
+interface EmbedResult {
+  frameId?: number
+  loaded: boolean
+}
+
+// Resolve the numeric frameId of the embedded player frame by
+// asking every frame in the tab for its URL. webNavigation is not
+// available to this worker build, so probe via scripting instead.
+// The main frame of the anchor tab is example.com; the player
+// subframe's URL may gain a trailing slash or query during load,
+// so matching is by origin + pathname rather than exact href.
+// Retries briefly because the subframe entry appears once the
+// iframe starts loading its document.
+async function resolvePlayerFrameId(
+  tabId: number,
+  frameUrl: string,
+  timeoutMs = 10_000
+): Promise<number | undefined> {
+  // eslint-disable-next-line n/no-unsupported-features/node-builtins
+  const wanted = new URL(frameUrl)
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "MAIN",
+        func: () => location.href
+      })
+      const match = results?.find((r) => {
+        if (r.frameId === 0 || typeof r.result !== "string") return false
+        try {
+          // eslint-disable-next-line n/no-unsupported-features/node-builtins
+          const u = new URL(r.result)
+          return u.origin === wanted.origin && u.pathname === wanted.pathname
+        } catch {
+          return false
+        }
+      })
+      if (match) return match.frameId
+    } catch {
+      // fall through to retry until the deadline
+    }
+    if (Date.now() >= deadline) return undefined
+    await delay(250)
+  }
+}
+
+async function embedPlayerFrame(
+  tabId: number,
+  frameUrl: string
+): Promise<EmbedResult> {
+  const embedFn = (url: string): Promise<EmbedResult> => {
+    const existing = document.getElementById(
+      "avs-player-frame"
+    ) as HTMLIFrameElement | null
+    if (existing && existing.dataset.avsUrl === url) {
+      return Promise.resolve({
+        frameId: undefined,
+        loaded: existing.dataset.avsLoaded === "1"
+      })
+    }
+    existing?.remove()
+    const frame = document.createElement("iframe")
+    frame.id = "avs-player-frame"
+    frame.dataset.avsUrl = url
+    frame.src = url
+    frame.style.cssText =
+      "position:fixed;left:0;top:0;width:1280px;height:720px;border:0;visibility:visible"
+    frame.setAttribute("allow", "autoplay; fullscreen")
+    ;(document.body || document.documentElement).appendChild(frame)
+    return new Promise<EmbedResult>((resolve) => {
+      const deadline = Date.now() + 15_000
+      const poll = (): void => {
+        if (frame.dataset.avsLoaded === "1") {
+          resolve({ loaded: true })
+          return
+        }
+        if (Date.now() >= deadline)
+          resolve({ loaded: false })
+        setTimeout(poll, 250)
+      }
+      frame.addEventListener("load", () => {
+        frame.dataset.avsLoaded = "1"
+      })
+      if (frame.contentWindow) {
+        try {
+          if ((frame.contentDocument?.readyState || "") === "complete")
+            frame.dataset.avsLoaded = "1"
+        } catch {
+          // cross-origin access throws; the load event is authoritative
+        }
+      }
+      poll()
+    })
+  }
+  // The embed probe polls for up to 15s inside the page, so the
+  // generic 10s executeScript ceiling would cut it off mid-load.
+  const result = await execInMainWorld<EmbedResult>(
+    tabId,
+    embedFn,
+    [frameUrl],
+    0,
+    20_000
+  )
+  const loaded = result?.loaded ?? false
+  if (!loaded) return { loaded: false }
+  const frameId = await resolvePlayerFrameId(tabId, frameUrl)
+  return { loaded: true, frameId }
+}
+
+// Start embedding the player frame once the anchor tab itself has
+// finished loading. Injecting before that races the initial
+// about:blank/navigation document: the embed script lands in a
+// document that is about to be replaced, so the iframe is lost and
+// the harvest silently runs in the host page. The returned promise
+// resolves with the frame id (or undefined when embedding failed)
+// and is also stored on the session for later requests.
+function startPlayerFrameEmbed(
+  session: OriginTabSession,
+  frameUrl: string
+): Promise<number | undefined> {
+  const promise = (async (): Promise<number | undefined> => {
+    const ready = await session.ready.catch(() => false)
+    if (!ready) return undefined
+    const result = await embedPlayerFrame(session.tabId, frameUrl).catch(
+      () => ({ loaded: false }) as EmbedResult
+    )
+    session.frameId = result.loaded ? result.frameId : undefined
+    return session.frameId
+  })()
+  session.frameReady = promise
+  return promise
+}
+
 async function acquireOriginTab(
   origin: string,
   tabUrl: string
 ): Promise<{
   tabId: number
   ready: Promise<boolean>
+  url: string
+  frameId?: number
+  frameReady?: Promise<number | undefined>
   release: (keepFocused: boolean) => Promise<void>
 }> {
   // Hard ceiling on tab creation/reload: chrome.tabs.create/update
@@ -424,11 +593,22 @@ async function acquireOriginTabInner(
 ): Promise<{
   tabId: number
   ready: Promise<boolean>
+  url: string
+  frameId?: number
+  frameReady?: Promise<number | undefined>
   release: (keepFocused: boolean) => Promise<void>
 }> {
+  // eslint-disable-next-line n/no-unsupported-features/node-builtins
+  const isPlayer = new URL(tabUrl).pathname.startsWith("/player/")
+  // The provider origin root is not a usable host page: it serves a
+  // bare "Cannot GET /" error with no content script, so script
+  // execution there can never embed the player. Anchor the tab on
+  // example.com instead — a stable page the extension can inject
+  // into — and embed the player in an iframe from there.
+  const anchorUrl = isPlayer ? "https://example.com/" : tabUrl
   let session = originTabs.get(origin)
   if (!session) {
-    const tab = await chrome.tabs.create({ url: tabUrl, active: false })
+    const tab = await chrome.tabs.create({ url: anchorUrl, active: false })
     if (tab.id === undefined) throw new Error("Failed to create tab")
     session = {
       tabId: tab.id,
@@ -437,30 +617,52 @@ async function acquireOriginTabInner(
       url: tabUrl
     }
     originTabs.set(origin, session)
+    // eslint-disable-next-line no-void
     void trackAnchorTab(tab.id)
+    if (isPlayer) startPlayerFrameEmbed(session, tabUrl)
   } else if (
-    // A fresh player page request must reload the anchor tab so the
-    // harvested pv/token globals belong to this session; playlist
-    // and segment requests instead reuse the anchor page context.
+    // A fresh player page must be re-embedded so the harvested
+    // pv/token globals belong to this session; playlist and
+    // segment requests instead reuse the existing frame context.
     session.url !== tabUrl &&
-    new URL(tabUrl).pathname.startsWith("/player/")
+    isPlayer
   ) {
-    await chrome.tabs
-      .update(session.tabId, { url: tabUrl })
-      .catch(() => undefined)
+    if (session.url !== anchorUrl) {
+      await chrome.tabs
+        .update(session.tabId, { url: anchorUrl })
+        .catch(() => undefined)
+      session.ready = waitForTabComplete(session.tabId)
+    }
     session.url = tabUrl
-    session.ready = waitForTabComplete(session.tabId)
+    startPlayerFrameEmbed(session, tabUrl)
   }
   if (session.idleTimer) {
     clearTimeout(session.idleTimer)
     session.idleTimer = undefined
   }
-  cancelAnchorClose()
+  cancelAnchorClose(session.tabId)
   session.refs += 1
   const current = session
   return {
     tabId: current.tabId,
     ready: current.ready,
+    // Live accessors, not snapshots: embedding finishes after
+    // acquisition returns, and a retry may replace the frame.
+    get url() {
+      return current.url
+    },
+    get frameId() {
+      return current.frameId
+    },
+    set frameId(value: number | undefined) {
+      current.frameId = value
+    },
+    get frameReady() {
+      return current.frameReady
+    },
+    set frameReady(value: Promise<number | undefined> | undefined) {
+      current.frameReady = value
+    },
     release: async (keepFocused: boolean) => {
       current.refs -= 1
       if (keepFocused) return
@@ -472,7 +674,9 @@ async function acquireOriginTabInner(
       scheduleAnchorClose(current.tabId)
       current.idleTimer = setTimeout(() => {
         if (originTabs.get(origin) === current) originTabs.delete(origin)
+        // eslint-disable-next-line no-void
         void untrackAnchorTab(current.tabId)
+        // eslint-disable-next-line no-void
         void chrome.tabs.remove(current.tabId).catch(() => undefined)
       }, SESSION_CLOSE_AFTER_USE_MS)
     }
@@ -497,7 +701,8 @@ export async function openFocusedTab(url: string): Promise<void> {
 
 async function executeRequestInTab(
   tabId: number,
-  req: RequestOption
+  req: RequestOption,
+  frameId?: number
 ): Promise<RequestResponse | undefined> {
   const spec: TabFetchSpec = {
     url: req.url,
@@ -516,7 +721,7 @@ async function executeRequestInTab(
               )
             }
   }
-  return execInMainWorld<RequestResponse>(tabId, fetchInPage, [spec])
+  return execInMainWorld<RequestResponse>(tabId, fetchInPage, [spec], frameId)
 }
 
 /**
@@ -565,8 +770,15 @@ async function runRequestInTabInner(
   let keepFocused = false
   try {
     await session.ready
+    // Await the embed promise itself: a frameId read at acquire
+    // time is taken before embedding finishes and would still be
+    // undefined here, silently running the fetch in the host page
+    // (which has no player globals to harvest).
+    let frameId = session.frameId
+    if (session.frameReady)
+      frameId = await session.frameReady.catch(() => undefined)
 
-    if (!(await waitForChallengeCleared(session.tabId))) {
+    if (!(await waitForChallengeCleared(session.tabId, frameId))) {
       keepFocused = true
       await focusTab(session.tabId)
       throw cloudflareChallengeError(req.url)
@@ -576,7 +788,7 @@ async function runRequestInTabInner(
     // never initializes its pv/token globals when an adblocker
     // blocks its ad script. Surface that directly instead of
     // letting the fetch fail downstream as a bare 403.
-    if (await hasAdblockWarning(session.tabId)) {
+    if (await hasAdblockWarning(session.tabId, frameId)) {
       keepFocused = true
       await focusTab(session.tabId)
       throw adblockBlockedError(
@@ -585,18 +797,39 @@ async function runRequestInTabInner(
       )
     }
 
-    let viaTab = await executeRequestInTab(session.tabId, req).catch(
+    let viaTab = await executeRequestInTab(session.tabId, req, frameId).catch(
       () => undefined
     )
     if (!viaTab) {
       // The tab may have landed on a browser error page (transient
       // origin 5xx): reload it once and retry before falling back
-      // to the plain background fetch.
+      // to the plain background fetch. For an iframe-embedded
+      // player the reload must go back to the host anchor page and
+      // re-embed the player; navigating the tab itself to a
+      // /player/* URL is rejected by the provider (frame-only
+      // playback) and would destroy the harvested context.
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins
+      const isPlayerRequest = new URL(req.url).pathname.startsWith(
+        "/player/"
+      )
+      const hasEmbeddedPlayer = Boolean(session.frameId ?? session.frameReady)
+      const retryAsIframe = hasEmbeddedPlayer || isPlayerRequest
+      const playerUrlToEmbed = isPlayerRequest ? req.url : session.url
+      const retryUrl = retryAsIframe ? "https://example.com/" : tabUrl
       await chrome.tabs
-        .update(session.tabId, { url: tabUrl })
+        .update(session.tabId, { url: retryUrl })
         .catch(() => undefined)
       await waitForTabComplete(session.tabId).catch(() => false)
-      viaTab = await executeRequestInTab(session.tabId, req).catch(
+      if (retryAsIframe) {
+        const embedded = await embedPlayerFrame(
+          session.tabId,
+          playerUrlToEmbed
+        ).catch(() => ({ loaded: false }) as EmbedResult)
+        frameId = embedded.loaded ? embedded.frameId : undefined
+        session.frameId = frameId
+        session.frameReady = Promise.resolve(frameId)
+      }
+      viaTab = await executeRequestInTab(session.tabId, req, frameId).catch(
         () => undefined
       )
     }
@@ -610,7 +843,7 @@ async function runRequestInTabInner(
     if (classification !== "ok") {
       keepFocused = true
       await focusTab(session.tabId)
-      if (await hasAdblockWarning(session.tabId)) {
+      if (await hasAdblockWarning(session.tabId, frameId)) {
         throw adblockBlockedError(
           req.url,
           `ERR_ADBLOCK_BLOCKED: ${origin} shows an adblock warning in the player tab; whitelist ${origin} in the adblocker and retry: ${req.url}`
