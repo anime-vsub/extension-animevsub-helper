@@ -1,3 +1,10 @@
+## [1.1.5](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.4...v1.1.5) (2026-12-08)
+
+
+### Bug Fixes
+
+* **tab:** bound tab transport waits and auto-close anchor tabs ([c20d0eb](https://github.com/anime-vsub/extension-animevsub-helper/commit/c20d0eb39f0ff4f1a4926ab1423196320b6638fc))
+
 ## [1.1.4](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.3...v1.1.4) (2026-12-08)
 
 
