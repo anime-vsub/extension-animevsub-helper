@@ -1,3 +1,10 @@
+## [1.1.6](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.5...v1.1.6) (2026-12-11)
+
+
+### Bug Fixes
+
+* **tab:** embed player in iframe for tab transport harvest ([904369e](https://github.com/anime-vsub/extension-animevsub-helper/commit/904369e3af8c5b55c66683ea9a5f7b7d88180c44))
+
 ## [1.1.5](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.4...v1.1.5) (2026-12-08)
 
 
