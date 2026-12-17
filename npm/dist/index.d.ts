@@ -4,6 +4,20 @@ interface RequestResponse {
     url: string;
     status: number;
 }
+type PlayerCaptureSegKey = {
+    url: string;
+    /** `X-Seg-Proof` value computed by the caller from the live `_avsKw`. */
+    proof?: string;
+    /** `X-Client-Env` fingerprint bound to the rendered session. */
+    env?: string;
+};
+type PlayerCaptureRequest = {
+    action: "playlist" | "segKeys" | "close";
+    /** Reject seg-key fetches when the frame's `_avsKw` rotated. */
+    expectedKw?: string;
+    segKeys?: PlayerCaptureSegKey[];
+    timeoutMs?: number;
+};
 type RequestOption = Pick<RequestInit, "method" | "cache" | "integrity" | "keepalive" | "redirect" | "referrerPolicy" | "window"> & {
     url: string;
     headers?: Record<string, string>;
@@ -16,6 +30,12 @@ type RequestOption = Pick<RequestInit, "method" | "cache" | "integrity" | "keepa
      * plain background fetch entirely.
      */
     forceTab?: boolean;
+    /**
+     * Run a live player-session capture instead of a plain HTTP request.
+     * The request URL is the player page to embed; captions/playlist/key
+     * fetches execute inside that rendered frame.
+     */
+    playerCapture?: PlayerCaptureRequest;
 };
 
 interface ClientRequestOption extends Omit<RequestOption, "signalId"> {

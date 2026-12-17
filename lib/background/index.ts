@@ -14,7 +14,11 @@ import {
 
 import { getReferrers } from "./logic/get-referrers"
 import { installReferrers } from "./logic/install-referers"
-import { openFocusedTab, runRequestInTab } from "./logic/tab-request"
+import {
+  capturePlayerInTab,
+  openFocusedTab,
+  runRequestInTab
+} from "./logic/tab-request"
 
 // setup install rules default
 // Rule-install failures must never reject `setup`: every background
@@ -47,6 +51,50 @@ export interface RequestResponse {
   status: number
 }
 
+export type PlayerCaptureSegKey = {
+  url: string
+  /** `X-Seg-Proof` value computed by the caller from the live `_avsKw`. */
+  proof?: string
+  /** `X-Client-Env` fingerprint bound to the rendered session. */
+  env?: string
+}
+
+export type PlayerCaptureRequest = {
+  action: "playlist" | "segKeys" | "close"
+  /** Reject seg-key fetches when the frame's `_avsKw` rotated. */
+  expectedKw?: string
+  segKeys?: PlayerCaptureSegKey[]
+  timeoutMs?: number
+}
+
+export type PlayerCapturePlaylist = {
+  body: string
+  headers: Record<string, string>
+  kw: string
+  envHash: string
+  origin: string
+  playlistUrl: string
+  harden: boolean
+  hardenShadow: boolean
+}
+
+export type PlayerCaptureSegKeyResult = {
+  url: string
+  ok: boolean
+  status?: number
+  /** Base64-encoded raw response bytes (wrapped or plain key). */
+  data?: string
+  error?: string
+}
+
+export type PlayerCaptureResult = {
+  ok: boolean
+  error?: string
+  diag?: string
+  playlist?: PlayerCapturePlaylist
+  segKeys?: PlayerCaptureSegKeyResult[]
+}
+
 export type RequestOption = Pick<
   RequestInit,
   | "method"
@@ -68,6 +116,12 @@ export type RequestOption = Pick<
    * plain background fetch entirely.
    */
   forceTab?: boolean
+  /**
+   * Run a live player-session capture instead of a plain HTTP request.
+   * The request URL is the player page to embed; playlist and seg-key
+   * fetches execute inside that rendered frame.
+   */
+  playerCapture?: PlayerCaptureRequest
 }
 
 // eslint-disable-next-line functional/no-classes
@@ -173,6 +227,16 @@ async function sendRequest(req: RequestOption): Promise<RequestResponse> {
   const fallbackFetch = () => fetchFromBackground(req, signal)
 
   try {
+    if (req.playerCapture) {
+      const result = await capturePlayerInTab(req, req.playerCapture)
+      return {
+        headers: {},
+        data: JSON.stringify(result),
+        url: req.url,
+        status: 200
+      } satisfies RequestResponse
+    }
+
     if (req.forceTab) return await runRequestInTab(req, fallbackFetch)
 
     const res = await fetchFromBackground(req, signal)

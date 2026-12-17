@@ -6,7 +6,18 @@ import {
   classifyResponse,
   cloudflareChallengeError
 } from "../../logic/detect-challenge"
-import type { RequestOption, RequestResponse } from "../index"
+import type {
+  PlayerCapturePlaylist,
+  PlayerCaptureRequest,
+  PlayerCaptureResult,
+  PlayerCaptureSegKeyResult,
+  RequestOption,
+  RequestResponse
+} from "../index"
+import {
+  installCaptureBlockRules,
+  removeCaptureBlockRules
+} from "./capture-rules"
 
 // Mirrors the headless-WebView polling in ~/app CloudflareManager:
 // wait for the page to load, then poll until the challenge markers are
@@ -19,6 +30,14 @@ const CHALLENGE_POLL_INTERVAL_MS = 1_000
 // error page) leaves the page's bridge call pending forever and
 // playback appears frozen with no error and no retry.
 const TAB_REQUEST_TIMEOUT_MS = 20_000
+// Live player-session capture: wait for the rendered player to expose
+// `_avsKw` and its playlist URL, fetch that playlist in-frame, then
+// keep the same iframe alive briefly so the caller's seg-key requests
+// reuse the exact rendered session (same rotated kw / cookies).
+const CAPTURE_PLAYLIST_TIMEOUT_MS = 30_000
+const CAPTURE_SESSION_GRACE_MS = 30_000
+const CAPTURE_POLL_INTERVAL_MS = 250
+const CAPTURE_ACCESS_TIMEOUT_MS = 15_000
 
 type TabBodySpec =
   | { kind: "none" }
@@ -91,6 +110,385 @@ async function fetchInPage(spec: TabFetchSpec): Promise<RequestResponse> {
   }
 
   return { status: res.status, url: res.url, headers, data }
+}
+
+interface PlaylistPageResult {
+  pending?: boolean
+  inFlight?: boolean
+  error?: string
+  status?: number
+  body?: string
+  diag?: unknown
+  playlist?: PlayerCapturePlaylist
+}
+
+// Runs in the live player iframe's MAIN world. Installs network hooks
+// (to learn the playlist URL/player env without touching playback) and
+// pauses media elements, then fetches the rendered session's own raw
+// playlist with credentials included. Does not click play/seek or let
+// JWPlayer fetch media segments (capture block rules stop those at the
+// network layer). Self-contained for executeScript serialization.
+async function capturePlaylistInPage(
+  sessionTimeoutMs: number
+): Promise<PlaylistPageResult> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const w = window as unknown as Record<string, any>
+  const abs = (value: string): string => {
+    try {
+      return new URL(value, w.location.href).href
+    } catch {
+      return value
+    }
+  }
+  const recordUrl = (value: unknown): void => {
+    try {
+      if (typeof value !== "string" || !value) return
+      if (value.indexOf("/playlist/") >= 0 || /\.m3u8(\?|#|$)/i.test(value)) {
+        if (!w.__playlistUrl) w.__playlistUrl = abs(value)
+      }
+    } catch {
+      // Ignore hook failures; the playlist URL is also discoverable
+      // from JWPlayer/perf entries.
+    }
+  }
+
+  if (!w.__avsCaptureHooks) {
+    w.__avsCaptureHooks = true
+    try {
+      const originalFetch = w.fetch
+      if (typeof originalFetch === "function") {
+        w.fetch = function (
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          input: any,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          init?: any
+        ) {
+          try {
+            recordUrl(typeof input === "string" ? input : input?.url)
+            const headers = init?.headers || input?.headers
+            let env = ""
+            if (headers?.get) {
+              env =
+                headers.get("X-Client-Env") || headers.get("x-client-env") || ""
+            } else if (headers && typeof headers === "object") {
+              for (const key of Object.keys(headers))
+                if (String(key).toLowerCase() === "x-client-env")
+                  env = String(headers[key])
+            }
+            if (env) w.__segEnv = env
+          } catch {
+            // ignore
+          }
+          return originalFetch.apply(this, arguments as never)
+        }
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const XHR = w.XMLHttpRequest
+      if (XHR?.prototype?.open) {
+        const open = XHR.prototype.open
+        const setRequestHeader = XHR.prototype.setRequestHeader
+        if (typeof setRequestHeader === "function") {
+          XHR.prototype.setRequestHeader = function (
+            name: string,
+            value: string
+          ) {
+            try {
+              if (String(name).toLowerCase() === "x-client-env" && value)
+                w.__segEnv = String(value)
+            } catch {
+              // ignore
+            }
+            return setRequestHeader.apply(this, arguments as never)
+          }
+        }
+        XHR.prototype.open = function (_method: string, url: unknown) {
+          try {
+            recordUrl(String(url))
+          } catch {
+            // ignore
+          }
+          return open.apply(this, arguments as never)
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const pauseMedia = (): void => {
+    try {
+      const media = w.document?.querySelectorAll?.("video, audio")
+      if (media) {
+        for (let index = 0; index < media.length; index++) {
+          try {
+            if (!media[index].paused) media[index].pause()
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof w.jwplayer === "function") {
+        const player = w.jwplayer()
+        if (player && typeof player.pause === "function") player.pause()
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const startPausingMedia = (): void => {
+    pauseMedia()
+    if (!w.__avsPauseTimer) {
+      w.__avsPauseTimer = setInterval(pauseMedia, 500)
+    }
+  }
+
+  if (w.__avsCaptureResult) {
+    startPausingMedia()
+    return w.__avsCaptureResult
+  }
+
+  const kw = typeof w._avsKw === "string" ? w._avsKw : ""
+  let candidate = ""
+  const consider = (value: unknown): void => {
+    if (candidate || typeof value !== "string" || !value) return
+    if (value.indexOf("/playlist/") >= 0 || /\.m3u8(\?|#|$)/i.test(value))
+      candidate = abs(value)
+  }
+  try {
+    if (typeof w.jwplayer === "function") {
+      const player = w.jwplayer()
+      if (player) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const inspectItem = (item: any): void => {
+          if (!item) return
+          consider(item.file)
+          if (Array.isArray(item.sources))
+            for (const source of item.sources)
+              consider(source?.file || source?.src)
+        }
+        if (typeof player.getPlaylist === "function") {
+          const list = player.getPlaylist()
+          if (Array.isArray(list)) for (const item of list) inspectItem(item)
+        }
+        if (typeof player.getPlaylistItem === "function")
+          inspectItem(player.getPlaylistItem())
+        if (typeof player.getConfig === "function") {
+          const config = player.getConfig()
+          const list = config?.playlist
+          if (Array.isArray(list)) for (const item of list) inspectItem(item)
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (!candidate) consider(w.__playlistUrl)
+  if (!candidate) {
+    try {
+      const entries = w.performance?.getEntriesByType?.("resource") || []
+      for (let index = entries.length - 1; index >= 0; index--) {
+        consider(entries[index]?.name)
+        if (candidate) break
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!kw || !candidate) {
+    // Mirror the Android capture nudge: the player may only request
+    // its playlist source after playback starts. Media segment
+    // requests are blocked at the network layer while this runs, and
+    // media is paused as soon as the playlist URL is available.
+    const readyState = w.document?.readyState || ""
+    if (readyState === "complete" && !w.__avsReadyAt)
+      w.__avsReadyAt = Date.now()
+    const idleWait = Date.now() - Number(w.__avsReadyAt || Date.now())
+    const playAt = Number(w.__avsPlayAt || 0)
+    if (
+      Number(w.__avsPlayTries || 0) < 60 &&
+      (idleWait > 2500 || w.__avsCaptureFailed) &&
+      Date.now() - playAt > 500
+    ) {
+      w.__avsPlayAt = Date.now()
+      w.__avsPlayTries = Number(w.__avsPlayTries || 0) + 1
+      try {
+        const button = w.document?.querySelector?.(".jw-icon-display")
+        if (button && typeof button.click === "function") button.click()
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof w.jwplayer === "function") {
+          const player = w.jwplayer()
+          if (player && typeof player.play === "function") player.play()
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      pending: true,
+      diag: {
+        pending: true,
+        hasKw: Boolean(kw),
+        hasPlaylist: Boolean(candidate),
+        hasProbe: Boolean(w._avsProbe?.envHash),
+        hasJw: typeof w.jwplayer === "function",
+        readyState,
+        title: w.document?.title || "",
+        href: w.location?.href || ""
+      }
+    }
+  }
+
+  if (w.__avsCaptureStarted) {
+    startPausingMedia()
+    const startedAt = Number(w.__avsCaptureStartedAt || 0)
+    if (Date.now() - startedAt > sessionTimeoutMs) {
+      return { error: "playlist-fetch-timeout" }
+    }
+    return { pending: true, inFlight: true }
+  }
+  w.__avsCaptureStarted = true
+  w.__avsCaptureStartedAt = Date.now()
+  startPausingMedia()
+
+  // Start the fetch without blocking this executeScript call so the
+  // background poller can observe completion via __avsCaptureResult.
+  void (async () => {
+    try {
+      const res = await w.fetch(candidate, {
+        credentials: "include",
+        cache: "no-store"
+      })
+      const headers: Record<string, string> = {}
+      const headerNames = [
+        "x-envelope",
+        "x-edge-tag",
+        "x-cache-node",
+        "x-request-trace",
+        "x-proxy-digest",
+        "x-client-env"
+      ]
+      for (const name of headerNames)
+        headers[name] = res.headers?.get?.(name) || ""
+      const body = await res.text()
+      if (!res.ok) {
+        w.__avsCaptureResult = {
+          error: `playlist HTTP ${res.status}`,
+          status: res.status,
+          body: body.slice(0, 200),
+          diag: {
+            href: w.location?.href || "",
+            title: w.document?.title || ""
+          }
+        }
+        return
+      }
+      const envHash = String(
+        w.__segEnv || w._avsProbe?.envHash || headers["x-client-env"] || ""
+      )
+      if (envHash) w.__segEnv = envHash
+      w.__playlistUrl = res.url || candidate
+      w.__avsCaptureResult = {
+        playlist: {
+          body,
+          headers,
+          kw,
+          envHash,
+          origin: w.location?.origin || "",
+          playlistUrl: res.url || candidate,
+          harden: Boolean(w._avsCryptoHarden),
+          hardenShadow: Boolean(w._avsCryptoHardenShadow)
+        }
+      }
+    } catch (error) {
+      w.__avsCaptureResult = {
+        error: `playlist fetch failed: ${String(error)}`
+      }
+    }
+  })()
+
+  return { pending: true, inFlight: true }
+}
+
+// Fetch every seg-key directly inside the same rendered player frame
+// with the proofs/env computed from its live `_avsKw`, matching the
+// Android capture direct flow. Self-contained for executeScript.
+async function fetchSegKeysInPage(spec: {
+  expectedKw?: string
+  segKeys: { url: string; proof?: string; env?: string }[]
+}): Promise<PlayerCaptureResult> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const w = window as unknown as Record<string, any>
+  if (spec.expectedKw && w._avsKw !== spec.expectedKw)
+    return { ok: false, error: "session-changed" }
+  try {
+    const media = w.document?.querySelectorAll?.("video, audio")
+    if (media) {
+      for (let index = 0; index < media.length; index++) {
+        try {
+          if (!media[index].paused) media[index].pause()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (typeof w.jwplayer === "function") {
+      const player = w.jwplayer()
+      if (player && typeof player.pause === "function") player.pause()
+    }
+  } catch {
+    // ignore
+  }
+
+  const results: PlayerCaptureSegKeyResult[] = []
+  for (const item of spec.segKeys) {
+    try {
+      const headers: Record<string, string> = { "X-Avs-Direct": "1" }
+      if (item.proof) headers["X-Seg-Proof"] = item.proof
+      if (item.env) headers["X-Client-Env"] = item.env
+      let target = item.url
+      try {
+        target = new URL(item.url, w.location?.href || undefined).href
+      } catch {
+        // Keep the raw URL when it cannot be resolved.
+      }
+      const res = await w.fetch(target, {
+        headers,
+        credentials: "include",
+        cache: "no-store"
+      })
+      if (!res.ok) {
+        results.push({ url: item.url, ok: false, status: res.status })
+        continue
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer())
+      let binary = ""
+      const chunkSize = 0x8000
+      for (let index = 0; index < bytes.length; index += chunkSize)
+        binary += String.fromCharCode(
+          ...bytes.subarray(index, index + chunkSize)
+        )
+      results.push({
+        url: item.url,
+        ok: true,
+        status: res.status,
+        data: btoa(binary)
+      })
+    } catch (error) {
+      results.push({ url: item.url, ok: false, error: String(error) })
+    }
+  }
+  return { ok: true, segKeys: results }
 }
 
 // Same challenge check as the WebView polling in ~/app. Self-contained
@@ -172,8 +570,16 @@ async function execInMainWorld<T>(
   }
 }
 
-async function isStillChallenging(tabId: number, frameId?: number): Promise<boolean> {
-  const main = await execInMainWorld<boolean>(tabId, readChallengeInPage, [], frameId)
+async function isStillChallenging(
+  tabId: number,
+  frameId?: number
+): Promise<boolean> {
+  const main = await execInMainWorld<boolean>(
+    tabId,
+    readChallengeInPage,
+    [],
+    frameId
+  )
   if (main !== undefined) return main
 
   // MV2 fallback: tabs.executeScript has no MAIN world, but reading the
@@ -188,8 +594,16 @@ async function isStillChallenging(tabId: number, frameId?: number): Promise<bool
   }
 }
 
-async function hasAdblockWarning(tabId: number, frameId?: number): Promise<boolean> {
-  const main = await execInMainWorld<boolean>(tabId, readAdblockWarningInPage, [], frameId)
+async function hasAdblockWarning(
+  tabId: number,
+  frameId?: number
+): Promise<boolean> {
+  const main = await execInMainWorld<boolean>(
+    tabId,
+    readAdblockWarningInPage,
+    [],
+    frameId
+  )
   if (main !== undefined) return main
 
   try {
@@ -353,6 +767,7 @@ void (async () => {
   if (!orphanIds.length) return
   await saveAnchorIds([])
   for (const tabId of orphanIds) {
+    await removeCaptureBlockRules(tabId).catch(() => undefined)
     try {
       await chrome.tabs.remove(tabId)
     } catch {
@@ -368,12 +783,15 @@ void (async () => {
 // was terminated in between.
 const CLOSE_ANCHOR_ALARM = "avsCloseAnchorTab"
 
-function scheduleAnchorClose(tabId: number): void {
+function scheduleAnchorClose(
+  tabId: number,
+  delayMs = SESSION_CLOSE_AFTER_USE_MS
+): void {
   try {
     // AlarmCreateInfo has no tabId field; carry it in the name
     // suffix so the handler can recover it after a worker restart.
     chrome.alarms?.create(`${CLOSE_ANCHOR_ALARM}:${tabId}`, {
-      delayInMinutes: SESSION_CLOSE_AFTER_USE_MS / 60000
+      delayInMinutes: Math.max(0.05, delayMs / 60000)
     })
   } catch {
     // alarms unavailable (older MV2 builds): setTimeout path covers it
@@ -399,10 +817,12 @@ try {
     const tabId = Number(alarm.name.slice(CLOSE_ANCHOR_ALARM.length + 1))
     if (!Number.isFinite(tabId)) return
     const ids = await loadAnchorIds()
-    if (!ids.includes(tabId)) return
-    await saveAnchorIds(ids.filter((id) => id !== tabId))
-    if (originTabs.get("https://storage.googleapiscdn.com")?.tabId === tabId)
-      originTabs.delete("https://storage.googleapiscdn.com")
+    if (ids.includes(tabId))
+      await saveAnchorIds(ids.filter((id) => id !== tabId))
+    for (const [originKey, active] of originTabs) {
+      if (active.tabId === tabId) originTabs.delete(originKey)
+    }
+    await removeCaptureBlockRules(tabId).catch(() => undefined)
     try {
       await chrome.tabs.remove(tabId)
     } catch {
@@ -411,6 +831,20 @@ try {
   })
 } catch {
   // alarms unavailable: orphan cleanup on startup still applies
+}
+
+try {
+  chrome.tabs.onRemoved?.addListener((tabId) => {
+    for (const [originKey, active] of originTabs) {
+      if (active.tabId === tabId) originTabs.delete(originKey)
+    }
+    // eslint-disable-next-line no-void
+    void untrackAnchorTab(tabId)
+    // eslint-disable-next-line no-void
+    void removeCaptureBlockRules(tabId)
+  })
+} catch {
+  // tabs API unavailable
 }
 
 // Embed the provider player in an iframe hosted on a page the
@@ -469,13 +903,14 @@ async function resolvePlayerFrameId(
 
 async function embedPlayerFrame(
   tabId: number,
-  frameUrl: string
+  frameUrl: string,
+  force = false
 ): Promise<EmbedResult> {
-  const embedFn = (url: string): Promise<EmbedResult> => {
+  const embedFn = (url: string, forceReload: boolean): Promise<EmbedResult> => {
     const existing = document.getElementById(
       "avs-player-frame"
     ) as HTMLIFrameElement | null
-    if (existing && existing.dataset.avsUrl === url) {
+    if (!forceReload && existing && existing.dataset.avsUrl === url) {
       return Promise.resolve({
         frameId: undefined,
         loaded: existing.dataset.avsLoaded === "1"
@@ -497,8 +932,7 @@ async function embedPlayerFrame(
           resolve({ loaded: true })
           return
         }
-        if (Date.now() >= deadline)
-          resolve({ loaded: false })
+        if (Date.now() >= deadline) resolve({ loaded: false })
         setTimeout(poll, 250)
       }
       frame.addEventListener("load", () => {
@@ -520,7 +954,7 @@ async function embedPlayerFrame(
   const result = await execInMainWorld<EmbedResult>(
     tabId,
     embedFn,
-    [frameUrl],
+    [frameUrl, force],
     0,
     20_000
   )
@@ -539,12 +973,13 @@ async function embedPlayerFrame(
 // and is also stored on the session for later requests.
 function startPlayerFrameEmbed(
   session: OriginTabSession,
-  frameUrl: string
+  frameUrl: string,
+  force = false
 ): Promise<number | undefined> {
   const promise = (async (): Promise<number | undefined> => {
     const ready = await session.ready.catch(() => false)
     if (!ready) return undefined
-    const result = await embedPlayerFrame(session.tabId, frameUrl).catch(
+    const result = await embedPlayerFrame(session.tabId, frameUrl, force).catch(
       () => ({ loaded: false }) as EmbedResult
     )
     session.frameId = result.loaded ? result.frameId : undefined
@@ -554,17 +989,35 @@ function startPlayerFrameEmbed(
   return promise
 }
 
-async function acquireOriginTab(
-  origin: string,
-  tabUrl: string
-): Promise<{
+interface ReleaseOptions {
+  /** Delay before closing the anchor tab after release (default 3s). */
+  keepOpenMs?: number
+  /** Close the anchor tab immediately when the last ref releases. */
+  closeNow?: boolean
+}
+
+interface OriginTabHandle {
   tabId: number
   ready: Promise<boolean>
   url: string
   frameId?: number
   frameReady?: Promise<number | undefined>
-  release: (keepFocused: boolean) => Promise<void>
-}> {
+  release: (keepFocused: boolean, options?: ReleaseOptions) => Promise<void>
+}
+
+interface AcquireOriginOptions {
+  blockCaptureResources?: boolean
+  /** Re-embed the player iframe even when the player URL is unchanged. */
+  forceEmbedPlayer?: boolean
+  /** Only reuse an already-live tab; fail if none is active for the origin. */
+  reuseExisting?: boolean
+}
+
+async function acquireOriginTab(
+  origin: string,
+  tabUrl: string,
+  options: AcquireOriginOptions = {}
+): Promise<OriginTabHandle> {
   // Hard ceiling on tab creation/reload: chrome.tabs.create/update
   // have no timeout of their own and a wedged call would otherwise
   // leave session.ready (and every caller awaiting it) pending
@@ -573,13 +1026,15 @@ async function acquireOriginTab(
   const acquireTimeout = new Promise<never>((_resolve, reject) => {
     acquireTimer = setTimeout(() => {
       reject(
-        new Error(`Acquiring origin tab timed out after ${LOAD_TIMEOUT_MS}ms: ${tabUrl}`)
+        new Error(
+          `Acquiring origin tab timed out after ${LOAD_TIMEOUT_MS}ms: ${tabUrl}`
+        )
       )
     }, LOAD_TIMEOUT_MS)
   })
   try {
     return await Promise.race([
-      acquireOriginTabInner(origin, tabUrl),
+      acquireOriginTabInner(origin, tabUrl, options),
       acquireTimeout
     ])
   } finally {
@@ -589,15 +1044,9 @@ async function acquireOriginTab(
 
 async function acquireOriginTabInner(
   origin: string,
-  tabUrl: string
-): Promise<{
-  tabId: number
-  ready: Promise<boolean>
-  url: string
-  frameId?: number
-  frameReady?: Promise<number | undefined>
-  release: (keepFocused: boolean) => Promise<void>
-}> {
+  tabUrl: string,
+  options: AcquireOriginOptions = {}
+): Promise<OriginTabHandle> {
   // eslint-disable-next-line n/no-unsupported-features/node-builtins
   const isPlayer = new URL(tabUrl).pathname.startsWith("/player/")
   // The provider origin root is not a usable host page: it serves a
@@ -607,6 +1056,20 @@ async function acquireOriginTabInner(
   // into — and embed the player in an iframe from there.
   const anchorUrl = isPlayer ? "https://example.com/" : tabUrl
   let session = originTabs.get(origin)
+  if (session) {
+    const alive = await chrome.tabs
+      .get(session.tabId)
+      .then(() => true)
+      .catch(() => false)
+    if (!alive) {
+      originTabs.delete(origin)
+      session = undefined
+    }
+  }
+  if (options.reuseExisting && (!session || session.url !== tabUrl)) {
+    throw new Error("No active capture session for this player")
+  }
+  let shouldEmbed = false
   if (!session) {
     const tab = await chrome.tabs.create({ url: anchorUrl, active: false })
     if (tab.id === undefined) throw new Error("Failed to create tab")
@@ -619,7 +1082,7 @@ async function acquireOriginTabInner(
     originTabs.set(origin, session)
     // eslint-disable-next-line no-void
     void trackAnchorTab(tab.id)
-    if (isPlayer) startPlayerFrameEmbed(session, tabUrl)
+    shouldEmbed = isPlayer
   } else if (
     // A fresh player page must be re-embedded so the harvested
     // pv/token globals belong to this session; playlist and
@@ -634,13 +1097,22 @@ async function acquireOriginTabInner(
       session.ready = waitForTabComplete(session.tabId)
     }
     session.url = tabUrl
-    startPlayerFrameEmbed(session, tabUrl)
+    shouldEmbed = true
+  } else if (isPlayer && options.forceEmbedPlayer) {
+    session.url = tabUrl
+    shouldEmbed = true
   }
   if (session.idleTimer) {
     clearTimeout(session.idleTimer)
     session.idleTimer = undefined
   }
   cancelAnchorClose(session.tabId)
+  if (options.blockCaptureResources) {
+    await installCaptureBlockRules(session.tabId).catch(() => undefined)
+  }
+  if (shouldEmbed) {
+    startPlayerFrameEmbed(session, tabUrl, options.forceEmbedPlayer)
+  }
   session.refs += 1
   const current = session
   return {
@@ -663,7 +1135,10 @@ async function acquireOriginTabInner(
     set frameReady(value: Promise<number | undefined> | undefined) {
       current.frameReady = value
     },
-    release: async (keepFocused: boolean) => {
+    release: async (
+      keepFocused: boolean,
+      releaseOptions: ReleaseOptions = {}
+    ) => {
       current.refs -= 1
       if (keepFocused) return
       if (current.refs > 0) return
@@ -671,16 +1146,240 @@ async function acquireOriginTabInner(
       // back-to-back requests on the same origin) instead of
       // keeping the anchor tab around for the full idle window.
       // keepFocused tabs stay open for manual challenge solving.
-      scheduleAnchorClose(current.tabId)
-      current.idleTimer = setTimeout(() => {
+      const delayMs = releaseOptions.closeNow
+        ? 0
+        : (releaseOptions.keepOpenMs ?? SESSION_CLOSE_AFTER_USE_MS)
+      const cleanup = async (): Promise<void> => {
         if (originTabs.get(origin) === current) originTabs.delete(origin)
+        await untrackAnchorTab(current.tabId)
+        await removeCaptureBlockRules(current.tabId).catch(() => undefined)
+        try {
+          await chrome.tabs.remove(current.tabId)
+        } catch {
+          // Already closed.
+        }
+      }
+      if (delayMs <= 0) {
+        await cleanup()
+        return
+      }
+      scheduleAnchorClose(current.tabId, delayMs)
+      current.idleTimer = setTimeout(() => {
         // eslint-disable-next-line no-void
-        void untrackAnchorTab(current.tabId)
-        // eslint-disable-next-line no-void
-        void chrome.tabs.remove(current.tabId).catch(() => undefined)
-      }, SESSION_CLOSE_AFTER_USE_MS)
+        void cleanup()
+      }, delayMs)
     }
   }
+}
+
+const captureQueues = new Map<string, Promise<unknown>>()
+
+function enqueueCapture<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = captureQueues.get(key) ?? Promise.resolve()
+  const run = previous.catch(() => undefined).then(task)
+  const tail = run.catch(() => undefined)
+  captureQueues.set(key, tail)
+  return run.finally(() => {
+    if (captureQueues.get(key) === tail) captureQueues.delete(key)
+  })
+}
+
+async function resolveSessionFrame(
+  session: OriginTabHandle,
+  playerUrl: string,
+  timeoutMs = 5_000
+): Promise<number | undefined> {
+  let frameId = session.frameId
+  if (session.frameReady) {
+    const readyFrame = await session.frameReady.catch(() => undefined)
+    if (readyFrame !== undefined) frameId = readyFrame
+  }
+  if (frameId === undefined) {
+    frameId = await resolvePlayerFrameId(session.tabId, playerUrl, timeoutMs)
+  }
+  return frameId
+}
+
+async function capturePlaylistInTab(
+  playerUrl: string,
+  origin: string,
+  capture: PlayerCaptureRequest
+): Promise<PlayerCaptureResult> {
+  // Always re-embed the iframe for a fresh capture: a new document
+  // gets a fresh per-page `_avsKw` and its own player session while
+  // sharing the anchor tab's cookies/storage (same browser profile).
+  const session = await acquireOriginTab(origin, playerUrl, {
+    blockCaptureResources: true,
+    forceEmbedPlayer: true
+  })
+  // eslint-disable-next-line functional/no-let
+  let keepAlive = false
+  try {
+    const ready = await session.ready.catch(() => false)
+    if (!ready) return { ok: false, error: "anchor-tab-load-failed" }
+    const frameId = await resolveSessionFrame(session, playerUrl)
+    if (frameId === undefined) {
+      return { ok: false, error: "player-frame-unavailable" }
+    }
+    if (
+      !(await waitForChallengeCleared(
+        session.tabId,
+        frameId,
+        CAPTURE_ACCESS_TIMEOUT_MS
+      ))
+    ) {
+      await focusTab(session.tabId)
+      return { ok: false, error: "cloudflare-challenge" }
+    }
+    if (await hasAdblockWarning(session.tabId, frameId)) {
+      await focusTab(session.tabId)
+      return { ok: false, error: "adblock-blocked" }
+    }
+
+    const timeoutMs = Math.max(
+      5_000,
+      Math.min(capture.timeoutMs ?? CAPTURE_PLAYLIST_TIMEOUT_MS, 60_000)
+    )
+    const deadline = Date.now() + timeoutMs
+    // eslint-disable-next-line functional/no-let
+    let lastDiag: unknown
+    while (Date.now() < deadline) {
+      const remaining = Math.max(1_000, deadline - Date.now())
+      const result = await execInMainWorld<PlaylistPageResult>(
+        session.tabId,
+        capturePlaylistInPage,
+        [timeoutMs],
+        frameId,
+        Math.min(5_000, remaining)
+      )
+      if (result?.playlist) {
+        keepAlive = true
+        return { ok: true, playlist: result.playlist }
+      }
+      if (result?.error) {
+        return {
+          ok: false,
+          error: result.error,
+          diag: JSON.stringify(result.diag ?? { body: result.body ?? "" })
+        }
+      }
+      if (result?.diag) lastDiag = result.diag
+      await delay(CAPTURE_POLL_INTERVAL_MS)
+    }
+    return {
+      ok: false,
+      error: "playlist-capture-timeout",
+      diag: JSON.stringify(lastDiag ?? {})
+    }
+  } catch (error) {
+    return { ok: false, error: String(error) }
+  } finally {
+    await session.release(
+      false,
+      keepAlive ? { keepOpenMs: CAPTURE_SESSION_GRACE_MS } : undefined
+    )
+  }
+}
+
+async function closeCaptureSession(
+  origin: string
+): Promise<PlayerCaptureResult> {
+  const session = originTabs.get(origin)
+  if (!session) return { ok: true }
+  originTabs.delete(origin)
+  if (session.idleTimer) clearTimeout(session.idleTimer)
+  cancelAnchorClose(session.tabId)
+  await untrackAnchorTab(session.tabId)
+  await removeCaptureBlockRules(session.tabId).catch(() => undefined)
+  try {
+    await chrome.tabs.remove(session.tabId)
+  } catch {
+    // Already closed.
+  }
+  return { ok: true }
+}
+
+async function captureSegKeysInTab(
+  playerUrl: string,
+  origin: string,
+  capture: PlayerCaptureRequest
+): Promise<PlayerCaptureResult> {
+  let session: OriginTabHandle
+  try {
+    session = await acquireOriginTab(origin, playerUrl, {
+      blockCaptureResources: true,
+      reuseExisting: true
+    })
+  } catch (error) {
+    return {
+      ok: false,
+      error: "capture-session-expired",
+      diag: String(error)
+    }
+  }
+  try {
+    const ready = await session.ready.catch(() => false)
+    if (!ready) return { ok: false, error: "anchor-tab-load-failed" }
+    const frameId = await resolveSessionFrame(session, playerUrl, 2_000)
+    if (frameId === undefined) {
+      return { ok: false, error: "player-frame-unavailable" }
+    }
+    const segKeys = capture.segKeys ?? []
+    if (!segKeys.length) return { ok: true, segKeys: [] }
+    const timeoutMs = Math.max(
+      5_000,
+      Math.min(capture.timeoutMs ?? 20_000, 60_000)
+    )
+    const result = await execInMainWorld<PlayerCaptureResult>(
+      session.tabId,
+      fetchSegKeysInPage,
+      [{ expectedKw: capture.expectedKw, segKeys }],
+      frameId,
+      timeoutMs
+    )
+    if (!result) return { ok: false, error: "seg-keys-exec-failed" }
+    return result
+  } catch (error) {
+    return { ok: false, error: String(error) }
+  } finally {
+    await session.release(false)
+  }
+}
+
+/**
+ * Run a live player-session capture inside the embedded player
+ * iframe: `playlist` waits for the rendered player's `_avsKw` and
+ * playlist URL, fetches the raw playlist in-frame and keeps the
+ * frame alive briefly; `segKeys` reuses that same frame to fetch
+ * every seg-key with proofs computed from the live session.
+ */
+export async function capturePlayerInTab(
+  req: RequestOption,
+  capture: PlayerCaptureRequest
+): Promise<PlayerCaptureResult> {
+  if (
+    typeof chrome === "undefined" ||
+    typeof chrome.scripting?.executeScript !== "function"
+  ) {
+    return { ok: false, error: "main-world-unavailable" }
+  }
+  // eslint-disable-next-line n/no-unsupported-features/node-builtins
+  let origin: string
+  try {
+    origin = new URL(req.url).origin
+  } catch {
+    return { ok: false, error: "invalid-player-url" }
+  }
+  return enqueueCapture(origin, async (): Promise<PlayerCaptureResult> => {
+    try {
+      if (capture.action === "close") return await closeCaptureSession(origin)
+      if (capture.action === "segKeys")
+        return await captureSegKeysInTab(req.url, origin, capture)
+      return await capturePlaylistInTab(req.url, origin, capture)
+    } catch (error) {
+      return { ok: false, error: String(error) }
+    }
+  })
 }
 
 export async function focusTab(tabId: number): Promise<void> {
@@ -809,9 +1508,7 @@ async function runRequestInTabInner(
       // /player/* URL is rejected by the provider (frame-only
       // playback) and would destroy the harvested context.
       // eslint-disable-next-line n/no-unsupported-features/node-builtins
-      const isPlayerRequest = new URL(req.url).pathname.startsWith(
-        "/player/"
-      )
+      const isPlayerRequest = new URL(req.url).pathname.startsWith("/player/")
       const hasEmbeddedPlayer = Boolean(session.frameId ?? session.frameReady)
       const retryAsIframe = hasEmbeddedPlayer || isPlayerRequest
       const playerUrlToEmbed = isPlayerRequest ? req.url : session.url
