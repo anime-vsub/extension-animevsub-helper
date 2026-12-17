@@ -17,12 +17,8 @@ export interface CaptureProfile {
     playerGlobal: string
     playerMethods: string[]
     playerItemFields: string[]
-    nudgeSelector: string
-    nudgePlayMethod: string
     playerPauseMethod: string
-    maxNudgeTries: number
-    idleWaitMs: number
-    minNudgeIntervalMs: number
+    playerMuteMethod: string
     pauseIntervalMs: number
     mediaSelector: string
   }
@@ -121,12 +117,8 @@ export const CAPTURE_PROFILE: CaptureProfile = {
       "sources",
       "playlist"
     ],
-    "nudgeSelector": ".jw-icon-display",
-    "nudgePlayMethod": "play",
     "playerPauseMethod": "pause",
-    "maxNudgeTries": 60,
-    "idleWaitMs": 2500,
-    "minNudgeIntervalMs": 500,
+    "playerMuteMethod": "setMute",
     "pauseIntervalMs": 500,
     "mediaSelector": "video, audio"
   },
