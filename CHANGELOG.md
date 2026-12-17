@@ -1,3 +1,16 @@
+# [1.2.0](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.6...v1.2.0) (2026-12-17)
+
+
+### Bug Fixes
+
+* **capture:** sync agent without JWPlayer play nudge, mute player ([d7009e0](https://github.com/anime-vsub/extension-animevsub-helper/commit/d7009e0b31ccf1d50f8f8fdb08e53404dfdac7f4))
+* **capture:** sync page agent alias for iframe windows ([211154a](https://github.com/anime-vsub/extension-animevsub-helper/commit/211154a5435db8f6505ee987e459dae4d33f99a1))
+
+
+### Features
+
+* **capture:** add live player session capture for playlist and seg-keys ([8a27bea](https://github.com/anime-vsub/extension-animevsub-helper/commit/8a27bea611ccbc08e7b7f23ef70a89e787057bb8))
+
 ## [1.1.6](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.5...v1.1.6) (2026-12-11)
 
 
