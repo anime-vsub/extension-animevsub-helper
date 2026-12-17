@@ -107,7 +107,7 @@ var randomUUID = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.ran
 };
 
 // ../package.json
-var version = "1.1.6";
+var version = "1.1.7";
 
 // src/index.ts
 function createPorter(method, options) {
