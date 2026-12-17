@@ -234,7 +234,7 @@ async function sendRequest(req: RequestOption): Promise<RequestResponse> {
         data: JSON.stringify(result),
         url: req.url,
         status: 200
-      } satisfies RequestResponse
+      } as RequestResponse
     }
 
     if (req.forceTab) return await runRequestInTab(req, fallbackFetch)

@@ -1,3 +1,5 @@
+import { CAPTURE_PROFILE } from "../generated/capture-profile"
+
 export type ResponseClassification = "ok" | "cloudflare" | "needs-js"
 
 export interface ClassifiableResponse {
@@ -7,18 +9,7 @@ export interface ClassifiableResponse {
   bodyText?: string
 }
 
-// Mirrors CloudflareManager.isCloudflareChallenge in the Android app
-// (~/app/app/src/main/java/git/shin/animevsub/utils/CloudflareManager.kt).
-const CF_KEYWORDS = [
-  "<title>Just a moment...</title>",
-  "cf-browser-verification",
-  "captcha-placeholder",
-  "Xác Minh An Toàn",
-  "Xác minh khu vực",
-  "Lỗi Server"
-] as const
-
-const JS_REQUIRED_MARKERS = ["_cf_chl_opt", "enable javascript"] as const
+const challengeMarkers = CAPTURE_PROFILE.markers.challenge
 
 /**
  * - "cloudflare": Cloudflare is demanding verification. The caller should
@@ -41,14 +32,24 @@ export function classifyResponse({
   if ((headers["cf-mitigated"] ?? "").includes("challenge")) return "cloudflare"
 
   if (
-    status >= 403 &&
-    status <= 599 &&
-    (body.includes("cf-challenge") || body.includes("ray-id"))
+    contentType.includes("text/html") &&
+    challengeMarkers.edgeBlockStatuses.includes(status) &&
+    challengeMarkers.edgeBlockHeader &&
+    Boolean(headers[challengeMarkers.edgeBlockHeader.toLowerCase()])
   )
     return "cloudflare"
 
   if (
-    CF_KEYWORDS.some(
+    status >= 403 &&
+    status <= 599 &&
+    challengeMarkers.errorStatusBodyIncludes.some((marker) =>
+      lowerBody.includes(marker.toLowerCase())
+    )
+  )
+    return "cloudflare"
+
+  if (
+    challengeMarkers.responseBodyIncludes.some(
       (keyword) =>
         body.includes(keyword) || lowerBody.includes(keyword.toLowerCase())
     )
@@ -56,10 +57,18 @@ export function classifyResponse({
     return "cloudflare"
 
   // JS redirect gate: an HTML shell with an empty title (see ~/app).
-  if (contentType.includes("text/html") && body.includes("<title></title>"))
+  if (
+    contentType.includes("text/html") &&
+    challengeMarkers.needsJsHtmlMarker &&
+    body.includes(challengeMarkers.needsJsHtmlMarker)
+  )
     return "needs-js"
 
-  if (JS_REQUIRED_MARKERS.some((marker) => lowerBody.includes(marker)))
+  if (
+    challengeMarkers.jsRequiredBodyIncludes.some((marker) =>
+      lowerBody.includes(marker.toLowerCase())
+    )
+  )
     return "needs-js"
 
   if (bodyText !== undefined && status === 200 && bodyText.trim() === "")
@@ -87,19 +96,13 @@ export const ADBLOCK_BLOCKED_CODE = "ERR_ADBLOCK_BLOCKED"
 // overlays a warning instead of initializing the player when an
 // adblocker blocks it, so the tab transport sees no player globals
 // and the app only surfaces a bare 403.
-const ADBLOCK_WARNING_MARKERS = [
-  "adblock",
-  "ad-block",
-  "ad blocker",
-  "chặn quảng cáo",
-  "trình chặn quảng cáo",
-  "please whitelist",
-  "disable your blocker"
-] as const
+const adblockBodyIncludes = CAPTURE_PROFILE.markers.adblock.bodyIncludes
 
 export function looksLikeAdblockWarning(text: string): boolean {
   const lowerText = text.toLowerCase()
-  return ADBLOCK_WARNING_MARKERS.some((marker) => lowerText.includes(marker))
+  return adblockBodyIncludes.some((marker) =>
+    lowerText.includes(marker.toLowerCase())
+  )
 }
 
 export function adblockBlockedError(

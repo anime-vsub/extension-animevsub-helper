@@ -32,7 +32,7 @@ type RequestOption = Pick<RequestInit, "method" | "cache" | "integrity" | "keepa
     forceTab?: boolean;
     /**
      * Run a live player-session capture instead of a plain HTTP request.
-     * The request URL is the player page to embed; captions/playlist/key
+     * The request URL is the player page to embed; playlist and seg-key
      * fetches execute inside that rendered frame.
      */
     playerCapture?: PlayerCaptureRequest;

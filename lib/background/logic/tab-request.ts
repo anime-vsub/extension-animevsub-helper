@@ -1,6 +1,8 @@
 /* eslint-disable no-undef */
 /* eslint-disable functional/no-let, functional/no-loop-statements */
 
+import { CAPTURE_AGENT_SCRIPT } from "../../generated/capture-agent"
+import { CAPTURE_PROFILE } from "../../generated/capture-profile"
 import {
   adblockBlockedError,
   classifyResponse,
@@ -14,6 +16,7 @@ import type {
   RequestOption,
   RequestResponse
 } from "../index"
+
 import {
   installCaptureBlockRules,
   removeCaptureBlockRules
@@ -39,79 +42,6 @@ const CAPTURE_SESSION_GRACE_MS = 30_000
 const CAPTURE_POLL_INTERVAL_MS = 250
 const CAPTURE_ACCESS_TIMEOUT_MS = 15_000
 
-type TabBodySpec =
-  | { kind: "none" }
-  | { kind: "text"; text: string }
-  | { kind: "form"; entries: [string, string][] }
-
-interface TabFetchSpec {
-  url: string
-  method: string
-  headers: Record<string, string>
-  body: TabBodySpec
-  responseType: "arraybuffer" | "json" | "text"
-}
-
-// Runs in the target page's MAIN world via chrome.scripting.executeScript.
-// It must stay self-contained: no imports or outer-scope references are
-// available when the function source is serialized into the page.
-async function fetchInPage(spec: TabFetchSpec): Promise<RequestResponse> {
-  let body: FormData | string | undefined
-  if (spec.body.kind === "form") {
-    body = new FormData()
-    for (const [key, value] of spec.body.entries) body.append(key, value)
-  } else if (spec.body.kind === "text") {
-    body = spec.body.text
-  }
-
-  const res = await fetch(spec.url, {
-    method: spec.method,
-    headers: spec.headers,
-    body,
-    credentials: "include"
-  })
-
-  const headers: Record<string, string> = {}
-  res.headers.forEach((value, key) => {
-    headers[key] = value
-  })
-
-  // The tab is a real rendered page, so its own scripts have already
-  // run: harvest their proof-of-view proof and transformed token
-  // (pv depends on real layout offsets and cannot be recomputed
-  // faithfully from the raw HTML).
-  const pageGlobals = window as unknown as Record<string, unknown>
-  if (typeof pageGlobals._avsPv === "string")
-    headers["x-avs-pv"] = pageGlobals._avsPv
-  if (typeof pageGlobals._avsSk === "string")
-    headers["x-avs-sk"] = pageGlobals._avsSk
-  // The seg-key wrap key bound to this page load: the HTML fetched
-  // via fetch() carries a freshly rotated _avsKw, so only the page
-  // global matches the session the playlist was issued to.
-  if (typeof pageGlobals._avsKw === "string")
-    headers["x-avs-kw"] = pageGlobals._avsKw
-  // The player's fingerprint probe: segment (chunks) requests must
-  // carry it as X-Client-Env or the origin answers 403
-  // "Missing segment token".
-  const probe = pageGlobals._avsProbe as { envHash?: unknown } | undefined
-  if (typeof probe?.envHash === "string")
-    headers["x-client-env"] = probe.envHash
-
-  let data: string
-  if (spec.responseType === "arraybuffer") {
-    const bytes = new Uint8Array(await res.arrayBuffer())
-    let binary = ""
-    const chunkSize = 0x8000
-    for (let i = 0; i < bytes.length; i += chunkSize)
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
-    data = btoa(binary)
-  } else {
-    data = await res.text()
-  }
-
-  return { status: res.status, url: res.url, headers, data }
-}
-
 interface PlaylistPageResult {
   pending?: boolean
   inFlight?: boolean
@@ -122,412 +52,97 @@ interface PlaylistPageResult {
   playlist?: PlayerCapturePlaylist
 }
 
-// Runs in the live player iframe's MAIN world. Installs network hooks
-// (to learn the playlist URL/player env without touching playback) and
-// pauses media elements, then fetches the rendered session's own raw
-// playlist with credentials included. Does not click play/seek or let
-// JWPlayer fetch media segments (capture block rules stop those at the
-// network layer). Self-contained for executeScript serialization.
-async function capturePlaylistInPage(
-  sessionTimeoutMs: number
-): Promise<PlaylistPageResult> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const w = window as unknown as Record<string, any>
-  const abs = (value: string): string => {
-    try {
-      return new URL(value, w.location.href).href
-    } catch {
-      return value
-    }
-  }
-  const recordUrl = (value: unknown): void => {
-    try {
-      if (typeof value !== "string" || !value) return
-      if (value.indexOf("/playlist/") >= 0 || /\.m3u8(\?|#|$)/i.test(value)) {
-        if (!w.__playlistUrl) w.__playlistUrl = abs(value)
-      }
-    } catch {
-      // Ignore hook failures; the playlist URL is also discoverable
-      // from JWPlayer/perf entries.
-    }
-  }
-
-  if (!w.__avsCaptureHooks) {
-    w.__avsCaptureHooks = true
-    try {
-      const originalFetch = w.fetch
-      if (typeof originalFetch === "function") {
-        w.fetch = function (
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          input: any,
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          init?: any
-        ) {
-          try {
-            recordUrl(typeof input === "string" ? input : input?.url)
-            const headers = init?.headers || input?.headers
-            let env = ""
-            if (headers?.get) {
-              env =
-                headers.get("X-Client-Env") || headers.get("x-client-env") || ""
-            } else if (headers && typeof headers === "object") {
-              for (const key of Object.keys(headers))
-                if (String(key).toLowerCase() === "x-client-env")
-                  env = String(headers[key])
-            }
-            if (env) w.__segEnv = env
-          } catch {
-            // ignore
-          }
-          return originalFetch.apply(this, arguments as never)
-        }
-      }
-    } catch {
-      // ignore
-    }
-    try {
-      const XHR = w.XMLHttpRequest
-      if (XHR?.prototype?.open) {
-        const open = XHR.prototype.open
-        const setRequestHeader = XHR.prototype.setRequestHeader
-        if (typeof setRequestHeader === "function") {
-          XHR.prototype.setRequestHeader = function (
-            name: string,
-            value: string
-          ) {
-            try {
-              if (String(name).toLowerCase() === "x-client-env" && value)
-                w.__segEnv = String(value)
-            } catch {
-              // ignore
-            }
-            return setRequestHeader.apply(this, arguments as never)
-          }
-        }
-        XHR.prototype.open = function (_method: string, url: unknown) {
-          try {
-            recordUrl(String(url))
-          } catch {
-            // ignore
-          }
-          return open.apply(this, arguments as never)
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const pauseMedia = (): void => {
-    try {
-      const media = w.document?.querySelectorAll?.("video, audio")
-      if (media) {
-        for (let index = 0; index < media.length; index++) {
-          try {
-            if (!media[index].paused) media[index].pause()
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-    try {
-      if (typeof w.jwplayer === "function") {
-        const player = w.jwplayer()
-        if (player && typeof player.pause === "function") player.pause()
-      }
-    } catch {
-      // ignore
-    }
-  }
-  const startPausingMedia = (): void => {
-    pauseMedia()
-    if (!w.__avsPauseTimer) {
-      w.__avsPauseTimer = setInterval(pauseMedia, 500)
-    }
-  }
-
-  if (w.__avsCaptureResult) {
-    startPausingMedia()
-    return w.__avsCaptureResult
-  }
-
-  const kw = typeof w._avsKw === "string" ? w._avsKw : ""
-  let candidate = ""
-  const consider = (value: unknown): void => {
-    if (candidate || typeof value !== "string" || !value) return
-    if (value.indexOf("/playlist/") >= 0 || /\.m3u8(\?|#|$)/i.test(value))
-      candidate = abs(value)
-  }
-  try {
-    if (typeof w.jwplayer === "function") {
-      const player = w.jwplayer()
-      if (player) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const inspectItem = (item: any): void => {
-          if (!item) return
-          consider(item.file)
-          if (Array.isArray(item.sources))
-            for (const source of item.sources)
-              consider(source?.file || source?.src)
-        }
-        if (typeof player.getPlaylist === "function") {
-          const list = player.getPlaylist()
-          if (Array.isArray(list)) for (const item of list) inspectItem(item)
-        }
-        if (typeof player.getPlaylistItem === "function")
-          inspectItem(player.getPlaylistItem())
-        if (typeof player.getConfig === "function") {
-          const config = player.getConfig()
-          const list = config?.playlist
-          if (Array.isArray(list)) for (const item of list) inspectItem(item)
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-  if (!candidate) consider(w.__playlistUrl)
-  if (!candidate) {
-    try {
-      const entries = w.performance?.getEntriesByType?.("resource") || []
-      for (let index = entries.length - 1; index >= 0; index--) {
-        consider(entries[index]?.name)
-        if (candidate) break
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (!kw || !candidate) {
-    // Mirror the Android capture nudge: the player may only request
-    // its playlist source after playback starts. Media segment
-    // requests are blocked at the network layer while this runs, and
-    // media is paused as soon as the playlist URL is available.
-    const readyState = w.document?.readyState || ""
-    if (readyState === "complete" && !w.__avsReadyAt)
-      w.__avsReadyAt = Date.now()
-    const idleWait = Date.now() - Number(w.__avsReadyAt || Date.now())
-    const playAt = Number(w.__avsPlayAt || 0)
-    if (
-      Number(w.__avsPlayTries || 0) < 60 &&
-      (idleWait > 2500 || w.__avsCaptureFailed) &&
-      Date.now() - playAt > 500
-    ) {
-      w.__avsPlayAt = Date.now()
-      w.__avsPlayTries = Number(w.__avsPlayTries || 0) + 1
-      try {
-        const button = w.document?.querySelector?.(".jw-icon-display")
-        if (button && typeof button.click === "function") button.click()
-      } catch {
-        // ignore
-      }
-      try {
-        if (typeof w.jwplayer === "function") {
-          const player = w.jwplayer()
-          if (player && typeof player.play === "function") player.play()
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return {
-      pending: true,
-      diag: {
-        pending: true,
-        hasKw: Boolean(kw),
-        hasPlaylist: Boolean(candidate),
-        hasProbe: Boolean(w._avsProbe?.envHash),
-        hasJw: typeof w.jwplayer === "function",
-        readyState,
-        title: w.document?.title || "",
-        href: w.location?.href || ""
-      }
-    }
-  }
-
-  if (w.__avsCaptureStarted) {
-    startPausingMedia()
-    const startedAt = Number(w.__avsCaptureStartedAt || 0)
-    if (Date.now() - startedAt > sessionTimeoutMs) {
-      return { error: "playlist-fetch-timeout" }
-    }
-    return { pending: true, inFlight: true }
-  }
-  w.__avsCaptureStarted = true
-  w.__avsCaptureStartedAt = Date.now()
-  startPausingMedia()
-
-  // Start the fetch without blocking this executeScript call so the
-  // background poller can observe completion via __avsCaptureResult.
-  void (async () => {
-    try {
-      const res = await w.fetch(candidate, {
-        credentials: "include",
-        cache: "no-store"
-      })
-      const headers: Record<string, string> = {}
-      const headerNames = [
-        "x-envelope",
-        "x-edge-tag",
-        "x-cache-node",
-        "x-request-trace",
-        "x-proxy-digest",
-        "x-client-env"
-      ]
-      for (const name of headerNames)
-        headers[name] = res.headers?.get?.(name) || ""
-      const body = await res.text()
-      if (!res.ok) {
-        w.__avsCaptureResult = {
-          error: `playlist HTTP ${res.status}`,
-          status: res.status,
-          body: body.slice(0, 200),
-          diag: {
-            href: w.location?.href || "",
-            title: w.document?.title || ""
-          }
-        }
-        return
-      }
-      const envHash = String(
-        w.__segEnv || w._avsProbe?.envHash || headers["x-client-env"] || ""
-      )
-      if (envHash) w.__segEnv = envHash
-      w.__playlistUrl = res.url || candidate
-      w.__avsCaptureResult = {
-        playlist: {
-          body,
-          headers,
-          kw,
-          envHash,
-          origin: w.location?.origin || "",
-          playlistUrl: res.url || candidate,
-          harden: Boolean(w._avsCryptoHarden),
-          hardenShadow: Boolean(w._avsCryptoHardenShadow)
-        }
-      }
-    } catch (error) {
-      w.__avsCaptureResult = {
-        error: `playlist fetch failed: ${String(error)}`
-      }
-    }
-  })()
-
-  return { pending: true, inFlight: true }
-}
-
-// Fetch every seg-key directly inside the same rendered player frame
-// with the proofs/env computed from its live `_avsKw`, matching the
-// Android capture direct flow. Self-contained for executeScript.
-async function fetchSegKeysInPage(spec: {
-  expectedKw?: string
-  segKeys: { url: string; proof?: string; env?: string }[]
-}): Promise<PlayerCaptureResult> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const w = window as unknown as Record<string, any>
-  if (spec.expectedKw && w._avsKw !== spec.expectedKw)
-    return { ok: false, error: "session-changed" }
-  try {
-    const media = w.document?.querySelectorAll?.("video, audio")
-    if (media) {
-      for (let index = 0; index < media.length; index++) {
-        try {
-          if (!media[index].paused) media[index].pause()
-        } catch {
-          // ignore
-        }
-      }
-    }
-    if (typeof w.jwplayer === "function") {
-      const player = w.jwplayer()
-      if (player && typeof player.pause === "function") player.pause()
-    }
-  } catch {
-    // ignore
-  }
-
-  const results: PlayerCaptureSegKeyResult[] = []
-  for (const item of spec.segKeys) {
-    try {
-      const headers: Record<string, string> = { "X-Avs-Direct": "1" }
-      if (item.proof) headers["X-Seg-Proof"] = item.proof
-      if (item.env) headers["X-Client-Env"] = item.env
-      let target = item.url
-      try {
-        target = new URL(item.url, w.location?.href || undefined).href
-      } catch {
-        // Keep the raw URL when it cannot be resolved.
-      }
-      const res = await w.fetch(target, {
-        headers,
-        credentials: "include",
-        cache: "no-store"
-      })
-      if (!res.ok) {
-        results.push({ url: item.url, ok: false, status: res.status })
-        continue
-      }
-      const bytes = new Uint8Array(await res.arrayBuffer())
-      let binary = ""
-      const chunkSize = 0x8000
-      for (let index = 0; index < bytes.length; index += chunkSize)
-        binary += String.fromCharCode(
-          ...bytes.subarray(index, index + chunkSize)
-        )
-      results.push({
-        url: item.url,
-        ok: true,
-        status: res.status,
-        data: btoa(binary)
-      })
-    } catch (error) {
-      results.push({ url: item.url, ok: false, error: String(error) })
-    }
-  }
-  return { ok: true, segKeys: results }
-}
-
-// Same challenge check as the WebView polling in ~/app. Self-contained
-// for the same executeScript reason as fetchInPage above.
-function readChallengeInPage(): boolean {
-  const text = document.body?.innerText ?? ""
-  return (
-    document.title.includes("Just a moment") ||
-    text.includes("cf-challenge") ||
-    text.includes("ray-id") ||
-    document.querySelector(".captcha-placeholder") !== null ||
-    // JS-gate shell: empty title + empty body while the challenge
-    // script is still running (a served playlist/text page has
-    // body text, so this does not false-positive on real content).
-    (document.title === "" && text.trim() === "")
-  )
-}
-
-const READ_CHALLENGE_CODE = `(${readChallengeInPage.toString()})()`
-
-// Mirrors ADBLOCK_WARNING_MARKERS in ../../logic/detect-challenge.
-// Self-contained for the same executeScript reason as above.
-function readAdblockWarningInPage(): boolean {
-  const text = (document.body?.innerText ?? "").toLowerCase()
-  return (
-    text.includes("adblock") ||
-    text.includes("ad-block") ||
-    text.includes("ad blocker") ||
-    text.includes("chặn quảng cáo") ||
-    text.includes("trình chặn quảng cáo") ||
-    text.includes("please whitelist") ||
-    text.includes("disable your blocker")
-  )
-}
-
-const READ_ADBLOCK_CODE = `(${readAdblockWarningInPage.toString()})()`
-
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+const CAPTURE_AGENT_FILE = "assets/capture-agent.js"
+
+// Runs in the target frame's MAIN world. Must stay self-contained: no
+// imports or outer-scope references are available when serialized.
+function dispatchPageAgent(
+  action: string,
+  spec: Record<string, unknown>
+): unknown {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const w = window as unknown as Record<string, any>
+  const agent =
+    w.__avsPageAgent ||
+    (typeof w.__avsCreatePageAgent === "function"
+      ? w.__avsCreatePageAgent(w)
+      : undefined)
+  if (!agent || typeof agent[action] !== "function") return undefined
+  return agent[action](spec)
+}
+
+// Inject the shared avs-core page agent (static asset synced from
+// avs-core) into the target frame's MAIN world, then invoke one action
+// with a spec carrying the shared capture profile.
+async function executeAgentAction<T>(
+  tabId: number,
+  action: string,
+  spec: Record<string, unknown>,
+  frameId?: number,
+  timeoutMs = 10_000
+): Promise<T | undefined> {
+  if (
+    typeof chrome !== "undefined" &&
+    typeof chrome.scripting?.executeScript === "function"
+  ) {
+    const result = await execInMainWorld<T>(
+      tabId,
+      dispatchPageAgent,
+      [action, spec],
+      frameId,
+      timeoutMs
+    )
+    if (result !== undefined) return result
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId ?? 0] },
+        world: "MAIN",
+        files: [CAPTURE_AGENT_FILE]
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any)
+    } catch {
+      return undefined
+    }
+    return execInMainWorld<T>(
+      tabId,
+      dispatchPageAgent,
+      [action, spec],
+      frameId,
+      timeoutMs
+    )
+  }
+  if (
+    typeof chrome !== "undefined" &&
+    typeof chrome.tabs?.executeScript === "function"
+  ) {
+    try {
+      const options: { frameId?: number } = {}
+      if (frameId !== undefined) options.frameId = frameId
+      await chrome.tabs.executeScript(tabId, {
+        code: CAPTURE_AGENT_SCRIPT,
+        ...options
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any)
+      const code = `(function(){var a=window.__avsPageAgent;if(!a||typeof a[${JSON.stringify(
+        action
+      )}]!=="function")return;return a[${JSON.stringify(
+        action
+      )}](${JSON.stringify(spec)});})()`
+      const results = await chrome.tabs.executeScript(tabId, {
+        code,
+        ...options
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any)
+      return results?.[0] as T | undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
 }
 
 async function execInMainWorld<T>(
@@ -558,7 +173,9 @@ async function execInMainWorld<T>(
       } as any),
       execTimeout
     ])
-    return results?.[0]?.result as T | undefined
+    // Chrome serializes an undefined page result as null; normalize
+    // both to undefined so callers know the action did not run.
+    return (results?.[0]?.result as T | null | undefined) ?? undefined
   } catch {
     // Frame is showing a browser error page (transient origin 5xx
     // during navigation) or has no usable frame: report "no result"
@@ -570,50 +187,32 @@ async function execInMainWorld<T>(
   }
 }
 
+async function readPageMarkers(
+  tabId: number,
+  frameId?: number
+): Promise<{ challenge: boolean; adblock: boolean }> {
+  const result = await executeAgentAction<{
+    challenge?: boolean
+    adblock?: boolean
+  }>(tabId, "probeMarkers", { profile: CAPTURE_PROFILE }, frameId, 5_000)
+  return {
+    challenge: Boolean(result?.challenge),
+    adblock: Boolean(result?.adblock)
+  }
+}
+
 async function isStillChallenging(
   tabId: number,
   frameId?: number
 ): Promise<boolean> {
-  const main = await execInMainWorld<boolean>(
-    tabId,
-    readChallengeInPage,
-    [],
-    frameId
-  )
-  if (main !== undefined) return main
-
-  // MV2 fallback: tabs.executeScript has no MAIN world, but reading the
-  // DOM from an isolated world is enough for the challenge check.
-  try {
-    const [value] = await chrome.tabs.executeScript(tabId, {
-      code: READ_CHALLENGE_CODE
-    })
-    return value ?? false
-  } catch {
-    return false
-  }
+  return (await readPageMarkers(tabId, frameId)).challenge
 }
 
 async function hasAdblockWarning(
   tabId: number,
   frameId?: number
 ): Promise<boolean> {
-  const main = await execInMainWorld<boolean>(
-    tabId,
-    readAdblockWarningInPage,
-    [],
-    frameId
-  )
-  if (main !== undefined) return main
-
-  try {
-    const [value] = await chrome.tabs.executeScript(tabId, {
-      code: READ_ADBLOCK_CODE
-    })
-    return value ?? false
-  } catch {
-    return false
-  }
+  return (await readPageMarkers(tabId, frameId)).adblock
 }
 
 async function waitForChallengeCleared(
@@ -819,9 +418,8 @@ try {
     const ids = await loadAnchorIds()
     if (ids.includes(tabId))
       await saveAnchorIds(ids.filter((id) => id !== tabId))
-    for (const [originKey, active] of originTabs) {
+    for (const [originKey, active] of originTabs)
       if (active.tabId === tabId) originTabs.delete(originKey)
-    }
     await removeCaptureBlockRules(tabId).catch(() => undefined)
     try {
       await chrome.tabs.remove(tabId)
@@ -835,9 +433,8 @@ try {
 
 try {
   chrome.tabs.onRemoved?.addListener((tabId) => {
-    for (const [originKey, active] of originTabs) {
+    for (const [originKey, active] of originTabs)
       if (active.tabId === tabId) originTabs.delete(originKey)
-    }
     // eslint-disable-next-line no-void
     void untrackAnchorTab(tabId)
     // eslint-disable-next-line no-void
@@ -996,6 +593,7 @@ interface ReleaseOptions {
   closeNow?: boolean
 }
 
+// eslint-disable-next-line functional/no-mixed-types
 interface OriginTabHandle {
   tabId: number
   ready: Promise<boolean>
@@ -1066,9 +664,8 @@ async function acquireOriginTabInner(
       session = undefined
     }
   }
-  if (options.reuseExisting && (!session || session.url !== tabUrl)) {
+  if (options.reuseExisting && (!session || session.url !== tabUrl))
     throw new Error("No active capture session for this player")
-  }
   let shouldEmbed = false
   if (!session) {
     const tab = await chrome.tabs.create({ url: anchorUrl, active: false })
@@ -1107,12 +704,10 @@ async function acquireOriginTabInner(
     session.idleTimer = undefined
   }
   cancelAnchorClose(session.tabId)
-  if (options.blockCaptureResources) {
+  if (options.blockCaptureResources)
     await installCaptureBlockRules(session.tabId).catch(() => undefined)
-  }
-  if (shouldEmbed) {
+  if (shouldEmbed)
     startPlayerFrameEmbed(session, tabUrl, options.forceEmbedPlayer)
-  }
   session.refs += 1
   const current = session
   return {
@@ -1194,9 +789,8 @@ async function resolveSessionFrame(
     const readyFrame = await session.frameReady.catch(() => undefined)
     if (readyFrame !== undefined) frameId = readyFrame
   }
-  if (frameId === undefined) {
+  if (frameId === undefined)
     frameId = await resolvePlayerFrameId(session.tabId, playerUrl, timeoutMs)
-  }
   return frameId
 }
 
@@ -1212,15 +806,13 @@ async function capturePlaylistInTab(
     blockCaptureResources: true,
     forceEmbedPlayer: true
   })
-  // eslint-disable-next-line functional/no-let
   let keepAlive = false
   try {
     const ready = await session.ready.catch(() => false)
     if (!ready) return { ok: false, error: "anchor-tab-load-failed" }
     const frameId = await resolveSessionFrame(session, playerUrl)
-    if (frameId === undefined) {
+    if (frameId === undefined)
       return { ok: false, error: "player-frame-unavailable" }
-    }
     if (
       !(await waitForChallengeCleared(
         session.tabId,
@@ -1241,14 +833,13 @@ async function capturePlaylistInTab(
       Math.min(capture.timeoutMs ?? CAPTURE_PLAYLIST_TIMEOUT_MS, 60_000)
     )
     const deadline = Date.now() + timeoutMs
-    // eslint-disable-next-line functional/no-let
     let lastDiag: unknown
     while (Date.now() < deadline) {
       const remaining = Math.max(1_000, deadline - Date.now())
-      const result = await execInMainWorld<PlaylistPageResult>(
+      const result = await executeAgentAction<PlaylistPageResult>(
         session.tabId,
-        capturePlaylistInPage,
-        [timeoutMs],
+        "capturePlaylist",
+        { profile: CAPTURE_PROFILE, timeoutMs },
         frameId,
         Math.min(5_000, remaining)
       )
@@ -1321,24 +912,48 @@ async function captureSegKeysInTab(
     const ready = await session.ready.catch(() => false)
     if (!ready) return { ok: false, error: "anchor-tab-load-failed" }
     const frameId = await resolveSessionFrame(session, playerUrl, 2_000)
-    if (frameId === undefined) {
+    if (frameId === undefined)
       return { ok: false, error: "player-frame-unavailable" }
-    }
     const segKeys = capture.segKeys ?? []
     if (!segKeys.length) return { ok: true, segKeys: [] }
     const timeoutMs = Math.max(
       5_000,
       Math.min(capture.timeoutMs ?? 20_000, 60_000)
     )
-    const result = await execInMainWorld<PlayerCaptureResult>(
+    const result = await executeAgentAction<{
+      ok?: boolean
+      error?: string
+      resources?: {
+        url: string
+        ok: boolean
+        status?: number
+        data?: string
+        error?: string
+      }[]
+    }>(
       session.tabId,
-      fetchSegKeysInPage,
-      [{ expectedKw: capture.expectedKw, segKeys }],
+      "fetchResources",
+      {
+        profile: CAPTURE_PROFILE,
+        expectedKw: capture.expectedKw,
+        items: segKeys
+      },
       frameId,
       timeoutMs
     )
     if (!result) return { ok: false, error: "seg-keys-exec-failed" }
-    return result
+    if (result.ok === false)
+      return { ok: false, error: result.error ?? "seg-keys-exec-failed" }
+    const segKeyResults: PlayerCaptureSegKeyResult[] = (
+      result.resources ?? []
+    ).map((item) => ({
+      url: item.url,
+      ok: item.ok,
+      ...(item.status !== undefined ? { status: item.status } : {}),
+      ...(item.data !== undefined ? { data: item.data } : {}),
+      ...(item.error !== undefined ? { error: item.error } : {})
+    }))
+    return { ok: true, segKeys: segKeyResults }
   } catch (error) {
     return { ok: false, error: String(error) }
   } finally {
@@ -1357,15 +972,18 @@ export async function capturePlayerInTab(
   req: RequestOption,
   capture: PlayerCaptureRequest
 ): Promise<PlayerCaptureResult> {
-  if (
-    typeof chrome === "undefined" ||
-    typeof chrome.scripting?.executeScript !== "function"
-  ) {
+  const hasScripting =
+    typeof chrome !== "undefined" &&
+    typeof chrome.scripting?.executeScript === "function"
+  const hasTabsExec =
+    typeof chrome !== "undefined" &&
+    typeof chrome.tabs?.executeScript === "function"
+  if (!hasScripting && !hasTabsExec)
     return { ok: false, error: "main-world-unavailable" }
-  }
-  // eslint-disable-next-line n/no-unsupported-features/node-builtins
+
   let origin: string
   try {
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
     origin = new URL(req.url).origin
   } catch {
     return { ok: false, error: "invalid-player-url" }
@@ -1403,24 +1021,30 @@ async function executeRequestInTab(
   req: RequestOption,
   frameId?: number
 ): Promise<RequestResponse | undefined> {
-  const spec: TabFetchSpec = {
-    url: req.url,
-    method: req.method ?? "GET",
-    headers: req.headers ?? {},
-    responseType: req.responseType ?? "text",
-    body:
-      req.data === undefined
-        ? { kind: "none" }
-        : typeof req.data === "string"
-          ? { kind: "text", text: req.data }
-          : {
-              kind: "form",
-              entries: Object.entries(req.data).map(
-                ([key, value]) => [key, String(value)] as [string, string]
-              )
-            }
-  }
-  return execInMainWorld<RequestResponse>(tabId, fetchInPage, [spec], frameId)
+  const body =
+    req.data === undefined
+      ? { kind: "none" as const }
+      : typeof req.data === "string"
+        ? { kind: "text" as const, text: req.data }
+        : {
+            kind: "form" as const,
+            entries: Object.entries(req.data).map(
+              ([key, value]) => [key, String(value)] as [string, string]
+            )
+          }
+  return executeAgentAction<RequestResponse>(
+    tabId,
+    "fetchWithHarvest",
+    {
+      profile: CAPTURE_PROFILE,
+      url: req.url,
+      method: req.method ?? "GET",
+      headers: req.headers ?? {},
+      responseType: req.responseType ?? "text",
+      body
+    },
+    frameId
+  )
 }
 
 /**
