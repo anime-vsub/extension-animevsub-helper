@@ -61,6 +61,7 @@ export const CAPTURE_PROFILE: CaptureProfile = {
       "pv": "_avsPv",
       "sk": "_avsSk",
       "kw": "_avsKw",
+      "kwT": "_avsKwT",
       "probeEnv": "_avsProbe.envHash",
       "harden": "_avsCryptoHarden",
       "hardenShadow": "_avsCryptoHardenShadow"

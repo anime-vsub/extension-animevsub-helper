@@ -71,6 +71,8 @@ export type PlayerCapturePlaylist = {
   body: string
   headers: Record<string, string>
   kw: string
+  /** `_avsKwT` clock captured from the page (server epoch + load time). */
+  kwT?: unknown
   envHash: string
   origin: string
   playlistUrl: string
