@@ -1,3 +1,10 @@
+## [1.2.1](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.2.0...v1.2.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **capture:** collect _avsKwT clock and page XHR seg-keys ([8b571bc](https://github.com/anime-vsub/extension-animevsub-helper/commit/8b571bc657e9b80dc4c6afd951f84ce4b7e09f2a))
+
 # [1.2.0](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.1.6...v1.2.0) (2026-12-17)
 
 
