@@ -38,7 +38,6 @@ const TAB_REQUEST_TIMEOUT_MS = 20_000
 // keep the same iframe alive briefly so the caller's seg-key requests
 // reuse the exact rendered session (same rotated kw / cookies).
 const CAPTURE_PLAYLIST_TIMEOUT_MS = 30_000
-const CAPTURE_SESSION_GRACE_MS = 30_000
 const CAPTURE_POLL_INTERVAL_MS = 250
 const CAPTURE_ACCESS_TIMEOUT_MS = 15_000
 
@@ -278,6 +277,8 @@ interface OriginTabSession {
   refs: number
   ready: Promise<boolean>
   idleTimer?: ReturnType<typeof setTimeout>
+  /** App tab that requested this capture; closing it tears down the anchor. */
+  ownerTabId?: number
   /** URL the tab is currently anchored at (usually the player page). */
   url: string
   /**
@@ -313,24 +314,78 @@ const SESSION_CLOSE_AFTER_USE_MS = 3_000
 
 const originTabs = new Map<string, OriginTabSession>()
 
-// The service worker can be terminated while anchor tabs are open,
-// losing the in-memory session map (and its idle-close timers) and
-// orphaning those tabs forever — every later play after a worker
-// restart would leave another tab behind. Track anchor tab ids in
-// session storage and close leftovers from a previous instance on
-// startup.
-const ANCHOR_IDS_KEY = "avsAnchorTabIds"
+// Active capture sessions are persisted in session storage so a
+// service worker restart can find and close any orphaned anchor tab
+// instead of leaking it. Completed captures close their tab; the next
+// episode creates a fresh one.
+interface StoredAnchorSession {
+  origin: string
+  tabId: number
+  url: string
+  ownerTabId?: number
+}
+
+const ANCHOR_SESSIONS_KEY = "avsAnchorSessions"
+const LEGACY_ANCHOR_IDS_KEY = "avsAnchorTabIds"
 
 function anchorStorageArea(): typeof chrome.storage.session | undefined {
   return chrome.storage?.session ?? chrome.storage.local
 }
 
-async function loadAnchorIds(): Promise<number[]> {
+async function loadStoredAnchorSessions(): Promise<StoredAnchorSession[]> {
   try {
     const area = anchorStorageArea()
     if (!area) return []
-    const result = await area.get(ANCHOR_IDS_KEY)
-    const value = result[ANCHOR_IDS_KEY]
+    const result = await area.get(ANCHOR_SESSIONS_KEY)
+    const value = result[ANCHOR_SESSIONS_KEY]
+    if (!Array.isArray(value)) return []
+    return value.filter(
+      (item): item is StoredAnchorSession =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as StoredAnchorSession).origin === "string" &&
+        typeof (item as StoredAnchorSession).tabId === "number" &&
+        typeof (item as StoredAnchorSession).url === "string"
+    )
+  } catch {
+    return []
+  }
+}
+
+let anchorPersistQueue: Promise<unknown> = Promise.resolve()
+
+async function persistAnchorSessions(): Promise<void> {
+  const run = async (): Promise<void> => {
+    try {
+      const area = anchorStorageArea()
+      if (!area) return
+      const sessions: StoredAnchorSession[] = []
+      for (const [origin, session] of originTabs) {
+        sessions.push({
+          origin,
+          tabId: session.tabId,
+          url: session.url,
+          ...(session.ownerTabId !== undefined
+            ? { ownerTabId: session.ownerTabId }
+            : {})
+        })
+      }
+      await area.set({ [ANCHOR_SESSIONS_KEY]: sessions })
+    } catch {
+      // Storage unavailable; cleanup is best-effort.
+    }
+  }
+  const next = anchorPersistQueue.then(run, run)
+  anchorPersistQueue = next.catch(() => undefined)
+  return next
+}
+
+async function loadLegacyAnchorIds(): Promise<number[]> {
+  try {
+    const area = anchorStorageArea()
+    if (!area) return []
+    const result = await area.get(LEGACY_ANCHOR_IDS_KEY)
+    const value = result[LEGACY_ANCHOR_IDS_KEY]
     return Array.isArray(value)
       ? value.filter((id) => typeof id === "number")
       : []
@@ -339,40 +394,66 @@ async function loadAnchorIds(): Promise<number[]> {
   }
 }
 
-async function saveAnchorIds(ids: number[]): Promise<void> {
+async function clearLegacyAnchorIds(): Promise<void> {
   try {
-    await anchorStorageArea()?.set({ [ANCHOR_IDS_KEY]: ids })
+    await anchorStorageArea()?.set({ [LEGACY_ANCHOR_IDS_KEY]: [] })
   } catch {
     // Storage unavailable; cleanup is best-effort.
   }
 }
 
-async function trackAnchorTab(tabId: number): Promise<void> {
-  const ids = await loadAnchorIds()
-  if (!ids.includes(tabId)) {
-    ids.push(tabId)
-    await saveAnchorIds(ids)
-  }
-}
-
-async function untrackAnchorTab(tabId: number): Promise<void> {
-  const ids = await loadAnchorIds()
-  await saveAnchorIds(ids.filter((id) => id !== tabId))
-}
-
-// eslint-disable-next-line no-void
-void (async () => {
-  const orphanIds = await loadAnchorIds()
-  if (!orphanIds.length) return
-  await saveAnchorIds([])
-  for (const tabId of orphanIds) {
-    await removeCaptureBlockRules(tabId).catch(() => undefined)
+const anchorStateReady = (async (): Promise<void> => {
+  const stored = await loadStoredAnchorSessions()
+  const keepTabs = new Set<number>()
+  for (const item of stored) {
+    const ownerAlive =
+      item.ownerTabId === undefined
+        ? true
+        : await chrome.tabs
+          .get(item.ownerTabId)
+          .then(() => true)
+          .catch(() => false)
+    const tabAlive =
+      ownerAlive &&
+      (await chrome.tabs
+        .get(item.tabId)
+        .then(() => true)
+        .catch(() => false))
+    if (tabAlive) {
+      originTabs.set(item.origin, {
+        tabId: item.tabId,
+        refs: 0,
+        ready: waitForTabComplete(item.tabId),
+        url: item.url,
+        ...(item.ownerTabId !== undefined
+          ? { ownerTabId: item.ownerTabId }
+          : {})
+      })
+      keepTabs.add(item.tabId)
+      await installCaptureBlockRules(item.tabId).catch(() => undefined)
+      continue
+    }
+    await removeCaptureBlockRules(item.tabId).catch(() => undefined)
     try {
-      await chrome.tabs.remove(tabId)
+      await chrome.tabs.remove(item.tabId)
     } catch {
       // Already closed.
     }
   }
+  const legacyIds = await loadLegacyAnchorIds()
+  if (legacyIds.length) {
+    await clearLegacyAnchorIds()
+    for (const tabId of legacyIds) {
+      if (keepTabs.has(tabId)) continue
+      await removeCaptureBlockRules(tabId).catch(() => undefined)
+      try {
+        await chrome.tabs.remove(tabId)
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+  await persistAnchorSessions()
 })()
 
 // Durable close timer: setTimeout dies with the service worker,
@@ -415,11 +496,9 @@ try {
     if (!alarm.name.startsWith(`${CLOSE_ANCHOR_ALARM}:`)) return
     const tabId = Number(alarm.name.slice(CLOSE_ANCHOR_ALARM.length + 1))
     if (!Number.isFinite(tabId)) return
-    const ids = await loadAnchorIds()
-    if (ids.includes(tabId))
-      await saveAnchorIds(ids.filter((id) => id !== tabId))
-    for (const [originKey, active] of originTabs)
+    for (const [originKey, active] of [...originTabs])
       if (active.tabId === tabId) originTabs.delete(originKey)
+    await persistAnchorSessions()
     await removeCaptureBlockRules(tabId).catch(() => undefined)
     try {
       await chrome.tabs.remove(tabId)
@@ -433,12 +512,30 @@ try {
 
 try {
   chrome.tabs.onRemoved?.addListener((tabId) => {
-    for (const [originKey, active] of originTabs)
-      if (active.tabId === tabId) originTabs.delete(originKey)
-    // eslint-disable-next-line no-void
-    void untrackAnchorTab(tabId)
-    // eslint-disable-next-line no-void
-    void removeCaptureBlockRules(tabId)
+    let changed = false
+    for (const [originKey, active] of [...originTabs]) {
+      if (active.tabId === tabId) {
+        originTabs.delete(originKey)
+        changed = true
+        // eslint-disable-next-line no-void
+        void removeCaptureBlockRules(tabId)
+        continue
+      }
+      if (active.ownerTabId === tabId) {
+        originTabs.delete(originKey)
+        changed = true
+        if (active.idleTimer) clearTimeout(active.idleTimer)
+        cancelAnchorClose(active.tabId)
+        // eslint-disable-next-line no-void
+        void removeCaptureBlockRules(active.tabId)
+        // eslint-disable-next-line no-void
+        void chrome.tabs.remove(active.tabId).catch(() => undefined)
+      }
+    }
+    if (changed) {
+      // eslint-disable-next-line no-void
+      void persistAnchorSessions()
+    }
   })
 } catch {
   // tabs API unavailable
@@ -609,6 +706,8 @@ interface AcquireOriginOptions {
   forceEmbedPlayer?: boolean
   /** Only reuse an already-live tab; fail if none is active for the origin. */
   reuseExisting?: boolean
+  /** App tab that owns the capture session; closing it closes the anchor. */
+  ownerTabId?: number
 }
 
 async function acquireOriginTab(
@@ -645,6 +744,7 @@ async function acquireOriginTabInner(
   tabUrl: string,
   options: AcquireOriginOptions = {}
 ): Promise<OriginTabHandle> {
+  await anchorStateReady
   // eslint-disable-next-line n/no-unsupported-features/node-builtins
   const isPlayer = new URL(tabUrl).pathname.startsWith("/player/")
   // The provider origin root is not a usable host page: it serves a
@@ -662,23 +762,47 @@ async function acquireOriginTabInner(
     if (!alive) {
       originTabs.delete(origin)
       session = undefined
+      // eslint-disable-next-line no-void
+      void persistAnchorSessions()
     }
   }
   if (options.reuseExisting && (!session || session.url !== tabUrl))
     throw new Error("No active capture session for this player")
   let shouldEmbed = false
   if (!session) {
-    const tab = await chrome.tabs.create({ url: anchorUrl, active: false })
+    // Open the capture tab next to the user's active tab without
+    // activating it. The player checks document visibility/focus, so
+    // fake those signals in its frame (see visibility-shim.js) instead
+    // of bringing the tab to the foreground.
+    const [activeTab] = await chrome.tabs
+      .query({ active: true, lastFocusedWindow: true })
+      .catch(() => [] as chrome.tabs.Tab[])
+    const tab = await chrome.tabs.create({
+      url: anchorUrl,
+      active: false,
+      ...(activeTab?.id !== undefined
+        ? { openerTabId: activeTab.id }
+        : {}),
+      ...(activeTab?.index !== undefined
+        ? { index: activeTab.index + 1 }
+        : {}),
+      ...(activeTab?.windowId !== undefined
+        ? { windowId: activeTab.windowId }
+        : {})
+    })
     if (tab.id === undefined) throw new Error("Failed to create tab")
     session = {
       tabId: tab.id,
       refs: 0,
       ready: waitForTabComplete(tab.id),
-      url: tabUrl
+      url: tabUrl,
+      ...(options.ownerTabId !== undefined
+        ? { ownerTabId: options.ownerTabId }
+        : {})
     }
     originTabs.set(origin, session)
     // eslint-disable-next-line no-void
-    void trackAnchorTab(tab.id)
+    void persistAnchorSessions()
     shouldEmbed = isPlayer
   } else if (
     // A fresh player page must be re-embedded so the harvested
@@ -687,23 +811,32 @@ async function acquireOriginTabInner(
     session.url !== tabUrl &&
     isPlayer
   ) {
-    if (session.url !== anchorUrl) {
-      await chrome.tabs
-        .update(session.tabId, { url: anchorUrl })
-        .catch(() => undefined)
-      session.ready = waitForTabComplete(session.tabId)
-    }
+    // Reload the anchor page before embedding the next episode: the
+    // host document stays the same tab, but a fresh document matches
+    // the freshly-created anchor state that player boot expects.
+    await chrome.tabs
+      .update(session.tabId, { url: anchorUrl })
+      .catch(() => undefined)
+    session.ready = waitForTabComplete(session.tabId)
     session.url = tabUrl
     shouldEmbed = true
   } else if (isPlayer && options.forceEmbedPlayer) {
     session.url = tabUrl
     shouldEmbed = true
   }
+  if (
+    options.ownerTabId !== undefined &&
+    session.ownerTabId !== options.ownerTabId
+  )
+    session.ownerTabId = options.ownerTabId
+
   if (session.idleTimer) {
     clearTimeout(session.idleTimer)
     session.idleTimer = undefined
   }
   cancelAnchorClose(session.tabId)
+  // eslint-disable-next-line no-void
+  void persistAnchorSessions()
   if (options.blockCaptureResources)
     await installCaptureBlockRules(session.tabId).catch(() => undefined)
   if (shouldEmbed)
@@ -746,7 +879,7 @@ async function acquireOriginTabInner(
         : (releaseOptions.keepOpenMs ?? SESSION_CLOSE_AFTER_USE_MS)
       const cleanup = async (): Promise<void> => {
         if (originTabs.get(origin) === current) originTabs.delete(origin)
-        await untrackAnchorTab(current.tabId)
+        await persistAnchorSessions()
         await removeCaptureBlockRules(current.tabId).catch(() => undefined)
         try {
           await chrome.tabs.remove(current.tabId)
@@ -797,16 +930,17 @@ async function resolveSessionFrame(
 async function capturePlaylistInTab(
   playerUrl: string,
   origin: string,
-  capture: PlayerCaptureRequest
+  capture: PlayerCaptureRequest,
+  sourceTabId?: number
 ): Promise<PlayerCaptureResult> {
   // Always re-embed the iframe for a fresh capture: a new document
   // gets a fresh per-page `_avsKw` and its own player session while
   // sharing the anchor tab's cookies/storage (same browser profile).
   const session = await acquireOriginTab(origin, playerUrl, {
     blockCaptureResources: true,
-    forceEmbedPlayer: true
+    forceEmbedPlayer: true,
+    ...(sourceTabId !== undefined ? { ownerTabId: sourceTabId } : {})
   })
-  let keepAlive = false
   try {
     const ready = await session.ready.catch(() => false)
     if (!ready) return { ok: false, error: "anchor-tab-load-failed" }
@@ -843,10 +977,9 @@ async function capturePlaylistInTab(
         frameId,
         Math.min(5_000, remaining)
       )
-      if (result?.playlist) {
-        keepAlive = true
+      if (result?.playlist)
         return { ok: true, playlist: result.playlist }
-      }
+
       if (result?.error) {
         return {
           ok: false,
@@ -865,22 +998,20 @@ async function capturePlaylistInTab(
   } catch (error) {
     return { ok: false, error: String(error) }
   } finally {
-    await session.release(
-      false,
-      keepAlive ? { keepOpenMs: CAPTURE_SESSION_GRACE_MS } : undefined
-    )
+    await session.release(false)
   }
 }
 
 async function closeCaptureSession(
   origin: string
 ): Promise<PlayerCaptureResult> {
+  await anchorStateReady
   const session = originTabs.get(origin)
   if (!session) return { ok: true }
   originTabs.delete(origin)
   if (session.idleTimer) clearTimeout(session.idleTimer)
   cancelAnchorClose(session.tabId)
-  await untrackAnchorTab(session.tabId)
+  await persistAnchorSessions()
   await removeCaptureBlockRules(session.tabId).catch(() => undefined)
   try {
     await chrome.tabs.remove(session.tabId)
@@ -893,13 +1024,15 @@ async function closeCaptureSession(
 async function captureSegKeysInTab(
   playerUrl: string,
   origin: string,
-  capture: PlayerCaptureRequest
+  capture: PlayerCaptureRequest,
+  sourceTabId?: number
 ): Promise<PlayerCaptureResult> {
   let session: OriginTabHandle
   try {
     session = await acquireOriginTab(origin, playerUrl, {
       blockCaptureResources: true,
-      reuseExisting: true
+      reuseExisting: true,
+      ...(sourceTabId !== undefined ? { ownerTabId: sourceTabId } : {})
     })
   } catch (error) {
     return {
@@ -970,7 +1103,8 @@ async function captureSegKeysInTab(
  */
 export async function capturePlayerInTab(
   req: RequestOption,
-  capture: PlayerCaptureRequest
+  capture: PlayerCaptureRequest,
+  sourceTabId?: number
 ): Promise<PlayerCaptureResult> {
   const hasScripting =
     typeof chrome !== "undefined" &&
@@ -991,9 +1125,20 @@ export async function capturePlayerInTab(
   return enqueueCapture(origin, async (): Promise<PlayerCaptureResult> => {
     try {
       if (capture.action === "close") return await closeCaptureSession(origin)
-      if (capture.action === "segKeys")
-        return await captureSegKeysInTab(req.url, origin, capture)
-      return await capturePlaylistInTab(req.url, origin, capture)
+      if (capture.action === "segKeys") {
+        return await captureSegKeysInTab(
+          req.url,
+          origin,
+          capture,
+          sourceTabId
+        )
+      }
+      return await capturePlaylistInTab(
+        req.url,
+        origin,
+        capture,
+        sourceTabId
+      )
     } catch (error) {
       return { ok: false, error: String(error) }
     }

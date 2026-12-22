@@ -204,7 +204,10 @@ async function fetchFromBackground(
   }
 }
 
-async function sendRequest(req: RequestOption): Promise<RequestResponse> {
+async function sendRequest(
+  req: RequestOption,
+  sourceTabId?: number
+): Promise<RequestResponse> {
   const { signalId } = req
 
   // eslint-disable-next-line functional/no-let
@@ -230,7 +233,11 @@ async function sendRequest(req: RequestOption): Promise<RequestResponse> {
 
   try {
     if (req.playerCapture) {
-      const result = await capturePlayerInTab(req, req.playerCapture)
+      const result = await capturePlayerInTab(
+        req,
+        req.playerCapture,
+        sourceTabId
+      )
       return {
         headers: {},
         data: JSON.stringify(result),
@@ -265,7 +272,8 @@ async function sendRequest(req: RequestOption): Promise<RequestResponse> {
 
 onMessage<RequestOption, string>(
   "http:request",
-  ({ data }): Promise<RequestResponse> => sendRequest(data)
+  ({ data, sender }): Promise<RequestResponse> =>
+    sendRequest(data, sender?.tabId)
 )
 
 // Only account endpoints (login/session handling in desktop-web) read the

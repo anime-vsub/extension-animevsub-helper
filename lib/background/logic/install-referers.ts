@@ -1,5 +1,6 @@
 /* eslint-disable no-undef */
 import allowlist from "../../../allowlist.yaml"
+
 import { createRule } from "./create-rule"
 import { installRules } from "./install-rules"
 
@@ -13,11 +14,14 @@ export function installReferrer(name: string, value: string) {
 
   return installRules(createRule(name, value))
 }
-// The player/playlist routes on googleapiscdn sit behind a Cloudflare
-// gate that only lets iframe-style navigations through (the same
+// The /player/* route on googleapiscdn sits behind a Cloudflare gate
+// that only lets iframe-style navigations through (the same
 // Sec-Fetch-* set the Android app sends). A background fetch cannot
 // set those forbidden headers itself, so rewrite them at the network
-// layer for exactly those routes.
+// layer for that route. Do not touch /playlist/*: the rendered
+// player issues its playlist XHR with CORS fetch metadata, and
+// rewriting it to iframe/navigate makes the edge reject the token
+// with 403 "Invalid session".
 const PLAYER_FETCH_RULE: chrome.declarativeNetRequest.Rule = {
   id: 990_001,
   priority: 1,
@@ -43,7 +47,7 @@ const PLAYER_FETCH_RULE: chrome.declarativeNetRequest.Rule = {
   },
   condition: {
     regexFilter:
-      "^https://(storage|stream)\\.googleapiscdn\\.com/(player|playlist)/",
+      "^https://(storage|stream)\\.googleapiscdn\\.com/player/",
     resourceTypes: [chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST]
   }
 }

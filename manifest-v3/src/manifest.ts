@@ -42,6 +42,21 @@ export async function getManifest() {
         run_at: "document_start",
         js: ["./dist/contentScripts/index.global.js"]
       },
+      {
+        // The provider only serves the playlist when its rendered
+        // player reports a visible, focused document. Capture runs in
+        // a background tab, so shim those signals in the player frame
+        // before the loader runs instead of forcing the tab to the
+        // foreground.
+        matches: [
+          "https://storage.googleapiscdn.com/player/*",
+          "https://stream.googleapiscdn.com/player/*"
+        ],
+        all_frames: true,
+        run_at: "document_start",
+        world: "MAIN",
+        js: ["./assets/visibility-shim.js"]
+      }
     ],
     content_security_policy: {
       extension_pages: isDev
