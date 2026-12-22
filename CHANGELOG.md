@@ -1,3 +1,10 @@
+## [1.2.2](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.2.1...v1.2.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **capture:** run player capture in a reusable background tab ([667443d](https://github.com/anime-vsub/extension-animevsub-helper/commit/667443d204960b6adda1af9021beb43d38932e11))
+
 ## [1.2.1](https://github.com/anime-vsub/extension-animevsub-helper/compare/v1.2.0...v1.2.1) (2026-12-21)
 
 
